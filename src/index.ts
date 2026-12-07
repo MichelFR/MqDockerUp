@@ -6,6 +6,7 @@ import DatabaseService from "./services/DatabaseService";
 import MigrationService from "./services/MigrationService";
 import TimeService from "./services/TimeService";
 import logger from "./services/LoggerService"
+import MqttTlsService from "./services/MqttTlsService";
 const _ = require('lodash');
 
 require('source-map-support').install();
@@ -23,7 +24,7 @@ const client = mqtt.connect(config.mqtt.connectionUri, {
   connectTimeout: Number(ConfigService.autoParseEnvVariable(config.mqtt.connectTimeout) ?? 60) * 1000,
   clientId: config.mqtt.clientId,
   reconnectPeriod: 5000,
-  rejectUnauthorized: false,
+  ...MqttTlsService.getTlsOptions(config.mqtt),
   will: {
     topic: availabilityTopic,
     payload: "offline",

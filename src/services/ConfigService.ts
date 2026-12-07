@@ -59,6 +59,8 @@ export default class ConfigService {
           connectTimeout: 60,
           protocolVersion: 5,
           maxReconnectDelay: 300, // Maximum reconnect delay in seconds
+          allowInvalidCerts: false, // Opt out of TLS certificate verification for mqtts:// brokers
+          caFile: "", // PEM file of the CA/self-signed certificate to trust
         },
         accessTokens: {
           dockerhub: "",
