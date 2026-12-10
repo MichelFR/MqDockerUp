@@ -1,4 +1,4 @@
-FROM node:lts-alpine
+FROM node:26-alpine
 
 # Install 'tini g++ make py3-pip'
 RUN apk add --no-cache tini g++ make py3-pip

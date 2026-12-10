@@ -1,5 +1,8 @@
 import logger from "../services/LoggerService";
 import Database from "better-sqlite3";
+import fs from "fs";
+
+fs.mkdirSync("./data", { recursive: true });
 
 export default class DatabaseService {
     static db: Database.Database = new Database('./data/database.db');
