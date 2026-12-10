@@ -88,7 +88,7 @@ jobs:
                 db.close();
                 console.log(\"node:sqlite OK on\", process.version);
               });
-            " 2>stderr.txt
+            " 2>stderr.txt || { echo "node:sqlite smoke test failed:"; cat stderr.txt; exit 1; }
             test -f data/database.db
             if [ -s stderr.txt ]; then echo "unexpected stderr (e.g. ExperimentalWarning):"; cat stderr.txt; exit 1; fi'
 
