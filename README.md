@@ -18,7 +18,8 @@ MqDockerUp uses various Docker Registry APIs (DockerHub/GHCR/LSCR) to get inform
 
 1. Clone the repository and install dependencies with`npm install`.
 2. Change the`config.yaml` file with your desired configuration.
-3. Run the project with`npm run start`.
+3. Build the project with`npm run build`.
+4. Run the project with`npm run start`.
 
 ### Docker
  * [`Docker run`](#run)

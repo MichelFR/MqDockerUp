@@ -34,7 +34,10 @@ jobs:
         run: npm ci
 
       - name: Type-check
-        run: npx tsc --noEmit -p tsconfig.json
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
 
       - name: Run tests
         run: npx jest --ci
