@@ -5,6 +5,8 @@ logs
 # Database
 *.sqlite
 *.db
+# Database created by the old better-sqlite3 code, used by the compatibility test
+!tests/fixtures/better-sqlite3-database.db
 
 # Build directory
 dist

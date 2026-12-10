@@ -1,7 +1,9 @@
 FROM node:26-alpine
 
-# Install 'tini g++ make py3-pip'
-RUN apk add --no-cache tini g++ make py3-pip
+# Install 'tini'. No compiler toolchain is needed: SQLite comes from Node's
+# built-in node:sqlite, and the only remaining native addon (cpu-features, an
+# optional dependency of ssh2) is skipped when it cannot be built.
+RUN apk add --no-cache tini
 
 # Create and set the working directory
 WORKDIR /app

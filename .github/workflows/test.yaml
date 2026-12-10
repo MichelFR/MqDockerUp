@@ -51,9 +51,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            load: true
           - platform: linux/arm64
-            load: false
 
     steps:
       - name: Checkout
@@ -71,19 +69,32 @@ jobs:
         with:
           context: .
           push: false
-          load: ${{ matrix.load }}
+          load: true
           platforms: ${{ matrix.platform }}
           tags: mqdockerup:ci
           cache-from: type=gha
 
-      - name: Smoke test native modules
-        if: matrix.load
-        run: docker run --rm mqdockerup:ci node -e "const D=require('better-sqlite3'); new D(':memory:').exec('select 1'); console.log('better-sqlite3 OK on', process.version)"
+      - name: Smoke test node:sqlite
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} --entrypoint sh mqdockerup:ci -c '
+            set -e
+            cd "$(mktemp -d)"
+            node -e "
+              const db = require(\"/app/dist/services/DatabaseService\").default;
+              db.addContainer(\"c1\", \"web\", \"nginx\", \"latest\");
+              db.setMeta(\"k\", \"v\");
+              db.getContainer(\"c1\", (err, row) => {
+                if (err || row.image !== \"nginx\" || db.getMeta(\"k\") !== \"v\") process.exit(1);
+                db.close();
+                console.log(\"node:sqlite OK on\", process.version);
+              });
+            " 2>stderr.txt || { echo "node:sqlite smoke test failed:"; cat stderr.txt; exit 1; }
+            test -f data/database.db
+            if [ -s stderr.txt ]; then echo "unexpected stderr (e.g. ExperimentalWarning):"; cat stderr.txt; exit 1; fi'
 
       - name: Smoke test compiled app and self-update helper
-        if: matrix.load
         run: |
-          docker run --rm --entrypoint sh mqdockerup:ci -c '
+          docker run --rm --platform ${{ matrix.platform }} --entrypoint sh mqdockerup:ci -c '
             set -e
             test -f dist/index.js
             node -e "require(\"./dist/services/SelfUpdateService\").default.helperCommand().join(\" \") === \"dist/self-update.js\" || process.exit(1)"
