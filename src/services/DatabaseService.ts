@@ -1,11 +1,17 @@
 import logger from "../services/LoggerService";
-import Database from "better-sqlite3";
+import { DatabaseSync } from "node:sqlite";
 import fs from "fs";
 
 fs.mkdirSync("./data", { recursive: true });
 
+/**
+ * node:sqlite returns rows as null-prototype objects; copy them into plain
+ * objects so callers get the same shape better-sqlite3 used to return.
+ */
+const toPlain = (row: any): any => (row === undefined ? undefined : { ...row });
+
 export default class DatabaseService {
-    static db: Database.Database = new Database('./data/database.db');
+    static db: DatabaseSync = new DatabaseSync('./data/database.db');
 
     /**
      * Initializes the database.
@@ -52,7 +58,7 @@ export default class DatabaseService {
      * @return An array of { topic, containerId } rows.
      */
     public static getAllTopics(): any[] {
-        return this.db.prepare('SELECT * FROM topics').all();
+        return this.db.prepare('SELECT * FROM topics').all().map(toPlain);
     }
 
     /**
@@ -80,7 +86,7 @@ export default class DatabaseService {
      */
     public static async getContainers(callback: Function) {
         try {
-            const rows = this.db.prepare('SELECT * FROM containers').all();
+            const rows = this.db.prepare('SELECT * FROM containers').all().map(toPlain);
             callback(null, rows);
         } catch (err) {
             callback(err, null);
@@ -94,7 +100,7 @@ export default class DatabaseService {
      */
     public static async getContainer(id: string, callback: Function) {
         try {
-            const row = this.db.prepare('SELECT * FROM containers WHERE id = ?').get(id);
+            const row = toPlain(this.db.prepare('SELECT * FROM containers WHERE id = ?').get(id));
             callback(null, row);
         } catch (err) {
             callback(err, null);
@@ -108,7 +114,7 @@ export default class DatabaseService {
      */
     public static async getTopics(containerId: string, callback: Function) {
         try {
-            const rows = this.db.prepare('SELECT * FROM topics WHERE containerId = ?').all(containerId);
+            const rows = this.db.prepare('SELECT * FROM topics WHERE containerId = ?').all(containerId).map(toPlain);
             callback(null, rows);
         } catch (err) {
             callback(err, null);

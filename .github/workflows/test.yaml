@@ -76,9 +76,9 @@ jobs:
           tags: mqdockerup:ci
           cache-from: type=gha
 
-      - name: Smoke test native modules
+      - name: Smoke test node:sqlite
         if: matrix.load
-        run: docker run --rm mqdockerup:ci node -e "const D=require('better-sqlite3'); new D(':memory:').exec('select 1'); console.log('better-sqlite3 OK on', process.version)"
+        run: docker run --rm mqdockerup:ci node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(':memory:'); if (db.prepare('select 1 as x').get().x !== 1) process.exit(1); console.log('node:sqlite OK on', process.version)"
 
       - name: Smoke test compiled app and self-update helper
         if: matrix.load
