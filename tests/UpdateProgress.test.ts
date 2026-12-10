@@ -10,6 +10,7 @@ jest.mock("../src/services/LoggerService", () => ({ __esModule: true, default: {
 } }));
 import HomeassistantService from "../src/services/HomeassistantService";
 import DockerService from "../src/services/DockerService";
+import SelfUpdateService from "../src/services/SelfUpdateService";
 
 describe("update progress payload", () => {
   afterEach(() => {
@@ -46,6 +47,16 @@ describe("update progress payload", () => {
       update_percentage: null, in_progress: false,
     }, { retain: false });
     publish.mockRestore();
+  });
+  test("rollback reports the running self image rather than the moved tag", async () => {
+    jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue("restored");
+    (DockerService.getImageInfo as jest.Mock).mockResolvedValue({RepoDigests: ["example@sha256:old"]});
+    (DockerService.getImageNewDigest as jest.Mock).mockResolvedValue("new");
+    (DockerService.getSourceRepo as jest.Mock).mockResolvedValue(null);
+    const publish = jest.spyOn(HomeassistantService, "publishMessage").mockImplementation(async () => {});
+    await HomeassistantService.publishImageUpdateMessage({Id: "restored", Image: "sha256:running-old", Name: "/example", Config: {Image: "example:latest"}}, {});
+    expect(DockerService.getImageInfo).toHaveBeenLastCalledWith("sha256:running-old");
+    expect(publish).toHaveBeenLastCalledWith(expect.anything(), expect.any(String), expect.objectContaining({installed_version: "latest: old", latest_version: "latest: new", in_progress: false}), {retain: true});
   });
   test.each([0, 25, 100, null])("preserves active progress %s", async percentage => {
     const publish = jest.spyOn(HomeassistantService, "publishMessage").mockImplementation(async () => {});

@@ -2,6 +2,7 @@ import Docker from "dockerode";
 import {ContainerInspectInfo} from "dockerode";
 import {EventEmitter} from 'events';
 import {ImageRegistryAdapterFactory} from "../registry-factory/ImageRegistryAdapterFactory";
+import {ImagePlatform} from "../registry-factory/ImageRegistryAdapter";
 import logger from "./LoggerService";
 import IgnoreService from "./IgnoreService";
 import HomeassistantService from "./HomeassistantService";
@@ -9,6 +10,8 @@ import DatabaseService from "./DatabaseService";
 import axios, { AxiosInstance } from 'axios';
 import {mqttClient} from "../index";
 import PullProgressService from "./PullProgressService";
+import SelfUpdateService from "./SelfUpdateService";
+import ConfigService from "./ConfigService";
 
 /**
  * Represents a Docker service for managing Docker containers and images.
@@ -17,6 +20,7 @@ export default class DockerService {
   public static docker = new Docker();
   public static events = new EventEmitter();
   public static updatingContainers: string[] = [];
+  public static selfUpdateContainerId: string | undefined;
   /** Source repository URL per image reference; null marks a lookup that found nothing. */
   public static SourceUrlCache = new Map<string, string | null>();
 
@@ -170,6 +174,25 @@ export default class DockerService {
     } catch (error: any) {
       logger.error(imageName, tag);
       logger.error(error);
+      return null;
+    }
+  }
+
+  /**
+   * Gets the org.opencontainers.image.version label of the registry image with the given digest.
+   * Lookups are cached per digest by the registry adapters.
+   * @param imageName - The name of the Docker image.
+   * @param tag - The tag of the Docker image.
+   * @param digest - The manifest (or index) digest of the image in the registry.
+   * @param platform - The platform of the local image, used to pick the manifest of multi-arch images.
+   * @returns A promise that resolves to the version label, or null if none could be found.
+   */
+  public static async getImageVersionLabel(imageName: string, tag: string, digest: string, platform?: ImagePlatform): Promise<string | null> {
+    try {
+      let adapter = ImageRegistryAdapterFactory.getAdapter(imageName, tag);
+      return await adapter.getVersionLabel(digest, platform);
+    } catch (error: any) {
+      logger.debug(`Failed to resolve version label for ${imageName}:${tag}: ${error?.message || error}`);
       return null;
     }
   }
@@ -328,8 +351,17 @@ export default class DockerService {
     }
   }
 
+  /** The configured readiness deadline (seconds) for a self-update replacement. */
+  private static getSelfUpdateTimeout(): unknown {
+    return ConfigService.getConfig()?.main?.selfUpdateTimeout;
+  }
+
   public static async updateContainer(containerId: string) {
     if (this.updatingContainers.includes(containerId)) {
+      return;
+    }
+    if (this.selfUpdateContainerId) {
+      logger.warn(`Cannot update ${containerId} while MqDockerUp is updating itself`);
       return;
     }
     this.updatingContainers.push(containerId);
@@ -354,6 +386,17 @@ export default class DockerService {
 
       if (info) {
         progressInfo = info;
+        if (info.Config.Image.toLowerCase().includes("mqdockerup") && !SelfUpdateService.canUpdate(info)) {
+          throw new Error("Cannot safely hand off an unidentified or unsupported MqDockerUp container");
+        }
+        if (SelfUpdateService.isSelf(info)) {
+          if (this.updatingContainers.some(id => id !== containerId)) {
+            throw new Error("Other container updates must finish before updating MqDockerUp");
+          }
+          this.selfUpdateContainerId = containerId;
+          // Reject an invalid readiness timeout before pulling anything.
+          SelfUpdateService.parseReadyTimeout(DockerService.getSelfUpdateTimeout());
+        }
         const oldImageId = info.Image;
         const image = info.Config.Image;
         const imageName = image.split(":")[0];
@@ -389,6 +432,12 @@ export default class DockerService {
                   // The pull has completed. Keep its measured completion visible
                   // until replacement finishes instead of returning HA to preparing.
                   await HomeassistantService.publishUpdateProgressMessage(info, mqttClient, reliableProgress ? 100 : null, true);
+
+                  if (SelfUpdateService.isSelf(info)) {
+                    await SelfUpdateService.start(DockerService.docker, info, DockerService.getSelfUpdateTimeout());
+                    resolve();
+                    return;
+                  }
 
                   const { endpointsConfig, primaryNetwork } = DockerService.buildNetworkEndpointsConfig(info, containerId);
 
@@ -554,6 +603,7 @@ export default class DockerService {
         await HomeassistantService.publishAbortUpdateMessage(progressInfo, mqttClient);
       }
     } finally {
+      if (this.selfUpdateContainerId === containerId) this.selfUpdateContainerId = undefined;
       this.updatingContainers = this.updatingContainers.filter((id) => id !== containerId && id !== replacementId);
     }
   }

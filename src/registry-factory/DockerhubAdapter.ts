@@ -1,8 +1,9 @@
 import logger from "../services/LoggerService";
-import { ImageRegistryAdapter } from "./ImageRegistryAdapter";
+import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
 
 export class DockerhubAdapter extends ImageRegistryAdapter {
     private static readonly DOCKER_API_URL = 'https://hub.docker.com/v2/repositories';
+    private static readonly REGISTRY_API_URL = 'https://registry-1.docker.io/v2';
     private tag: string;
 
     constructor(image: string, tag: string = 'latest', accessToken?: string) {
@@ -69,5 +70,19 @@ export class DockerhubAdapter extends ImageRegistryAdapter {
             logger.warn(`This might be a locally generated image. To prevent similar issues, exclude it from future MqDockerUp checks (see docs)`);
             throw error;
         }
+    }
+
+    private getRepoPath(): string {
+        return this.getImageUrl()
+            .replace(`${DockerhubAdapter.DOCKER_API_URL}/`, "")
+            .replace(`/tags/${this.tag}`, "");
+    }
+
+    protected getRegistryLocation(): RegistryLocation {
+        return { baseUrl: DockerhubAdapter.REGISTRY_API_URL, repoPath: this.getRepoPath() };
+    }
+
+    protected getRegistryAuthHeaders(location: RegistryLocation): Promise<Record<string, string>> {
+        return this.getDockerHubAuthHeaders(location);
     }
 }

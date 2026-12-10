@@ -4,6 +4,7 @@ main:
   containerCheckOnChanges: true
   updateCheckInterval: ""
   prefix: ""
+  selfUpdateTimeout: 600
 
 # MQTT Configuration
 mqtt:
@@ -17,6 +18,11 @@ mqtt:
   connectTimeout: 60
   protocolVersion: 5
   maxReconnectDelay: 300
+  # TLS (mqtts:// or wss:// only). Certificates are always verified unless
+  # allowInvalidCerts is true. For a self-signed broker set caFile instead.
+  caFile: ""
+  serverName: ""
+  allowInvalidCerts: false
 
 # Access Tokens Configuration
 accessTokens:

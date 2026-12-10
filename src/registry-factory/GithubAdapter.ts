@@ -1,6 +1,6 @@
 import ConfigService from "../services/ConfigService";
 import logger from "../services/LoggerService";
-import { ImageRegistryAdapter } from "./ImageRegistryAdapter";
+import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
 
 const config = ConfigService.getConfig();
 
@@ -59,5 +59,13 @@ export class GithubAdapter extends ImageRegistryAdapter {
         }
 
         return { newDigest: "" };
+    }
+
+    protected getRegistryLocation(): RegistryLocation | null {
+        // Same as checkForNewDigest: without a token the registry API is not queried
+        if (!config?.accessTokens?.github) return null;
+
+        const [registry, ...repoPath] = this.image.split(':')[0].split('/');
+        return { baseUrl: `https://${registry}/v2`, repoPath: repoPath.join('/') };
     }
 }
