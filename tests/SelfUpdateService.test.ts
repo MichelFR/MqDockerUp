@@ -123,6 +123,11 @@ describe("SelfUpdateService", () => {
     expect(old.stop).not.toHaveBeenCalled();
   });
 
+  test("starts the helper script from the layout this instance runs from", () => {
+    expect(SelfUpdateService.helperCommand("/app/dist/services/SelfUpdateService.js")).toEqual(["dist/self-update.js"]);
+    expect(SelfUpdateService.helperCommand("/app/src/services/SelfUpdateService.ts")).toEqual(["node_modules/ts-node/dist/bin.js", "src/self-update.ts"]);
+  });
+
   test("helper has only the socket, runs known code, and pins the target", async () => {
     jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
     const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), start: jest.fn(), wait: jest.fn().mockResolvedValue({StatusCode: 0}), remove: jest.fn()};

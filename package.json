@@ -2,10 +2,12 @@
   "name": "mqdockerup",
   "version": "2.2.3",
   "description": "A Node.js application that pushes information about running Docker containers to an MQTT server.",
-  "main": "index.js",
+  "main": "dist/index.js",
   "scripts": {
     "test": "jest",
-    "start": "ts-node src/index.ts"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.test.json",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js"
   },
   "author": "Michel Ferreira Ribeiro",
   "license": "MIT",
@@ -29,6 +31,8 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@swc/core": "^1.16.30",
+    "@swc/jest": "^0.2.39",
     "@types/better-sqlite3": "^9.6.0",
     "@types/dockerode": "^4.0.2",
     "@types/figlet": "^1.12.0",
@@ -37,9 +41,7 @@
     "jest": "^30.5.2",
     "nodemon": "^3.1.14",
     "source-map-support": "^0.5.21",
-    "ts-jest": "^29.4.15",
-    "ts-node": "^10.9.2",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2"
   },
   "overrides": {
     "js-yaml": "^4.2.0"

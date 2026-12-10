@@ -8,7 +8,9 @@ const mockDb = {
 
 jest.mock("../src/services/DatabaseService", () => ({
   __esModule: true,
-  default: mockDb,
+  get default() {
+    return mockDb;
+  },
 }));
 
 import MigrationService from "../src/services/MigrationService";

@@ -15,5 +15,8 @@ RUN npm ci
 # Copy the rest of the application
 COPY . .
 
+# Compile TypeScript to dist/
+RUN npm run build
+
 # Specify the command to run
 CMD ["npm", "run", "start"]
