@@ -11,7 +11,9 @@ fs.mkdirSync("./data", { recursive: true });
 const toPlain = (row: any): any => (row === undefined ? undefined : { ...row });
 
 export default class DatabaseService {
-    static db: DatabaseSync = new DatabaseSync('./data/database.db');
+    // better-sqlite3 waited up to 5 s on a locked database; node:sqlite's
+    // default is 0 (fail immediately with SQLITE_BUSY), so keep the old wait.
+    static db: DatabaseSync = new DatabaseSync('./data/database.db', { timeout: 5000 });
 
     /**
      * Initializes the database.
@@ -150,6 +152,10 @@ export default class DatabaseService {
      * Closes the database connection.
      */
     public static async close() {
+        // node:sqlite throws when closing twice; better-sqlite3 ignored it.
+        if (!this.db.isOpen) {
+            return;
+        }
         try {
             this.db.close();
             logger.info('Closed the database connection.');

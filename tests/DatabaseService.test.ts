@@ -65,6 +65,10 @@ describe("DatabaseService (node:sqlite)", () => {
       expect(mockLogger.error).not.toHaveBeenCalled();
     });
 
+    it("waits up to 5 s on a locked database like better-sqlite3 did", () => {
+      expect(db.db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+    });
+
     it("init is idempotent", () => {
       db.init();
       expect(mockLogger.error).not.toHaveBeenCalled();
@@ -178,10 +182,13 @@ describe("DatabaseService (node:sqlite)", () => {
       await expect(db.containerExists("c1")).rejects.toEqual(anError);
       await expect(db.addContainer("c1", "web", "nginx", "latest")).rejects.toEqual(anError);
 
-      // init and a second close log the failure instead of throwing.
+      // init logs the failure instead of throwing; a second close is a no-op.
       db.init();
+      expect(mockLogger.error).toHaveBeenCalledTimes(1);
+      mockLogger.info.mockClear();
       await db.close();
-      expect(mockLogger.error).toHaveBeenCalledTimes(2);
+      expect(mockLogger.error).toHaveBeenCalledTimes(1);
+      expect(mockLogger.info).not.toHaveBeenCalled();
     });
 
     it("persists data across reopening the file", async () => {
