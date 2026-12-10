@@ -4,6 +4,7 @@ main:
   containerCheckOnChanges: true
   updateCheckInterval: ""
   prefix: ""
+  selfUpdateTimeout: 600
 
 # MQTT Configuration
 mqtt:

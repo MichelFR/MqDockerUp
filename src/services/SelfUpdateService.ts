@@ -8,6 +8,7 @@ export default class SelfUpdateService {
   public static readonly predecessorVariable = "MQDOCKERUP_PREDECESSOR_ID";
   public static readonly helperLabel = "mqdockerup.self_update";
   public static readonly timeoutVariable = "MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT";
+  public static readonly defaultReadyTimeout = 600;
   public static handoffContainerId: string | undefined;
   public static predecessorContainerId: string | undefined;
   private static readonly socketPath = "/var/run/docker.sock";
@@ -52,10 +53,15 @@ export default class SelfUpdateService {
       info.Mounts?.some(mount => mount.Destination === this.socketPath && mount.Type === "bind") === true;
   }
 
-  public static async start(docker: Docker, info: ContainerInspectInfo): Promise<void> {
+  /**
+   * Hands this instance over to a helper container that replaces it.
+   * @param timeoutSeconds Readiness deadline for the replacement (`main.selfUpdateTimeout`)
+   */
+  public static async start(docker: Docker, info: ContainerInspectInfo, timeoutSeconds?: unknown): Promise<void> {
     if (!this.canUpdate(info)) throw new Error("Self-update requires an identified container and a mounted Docker socket without AutoRemove");
+    // Validate before pulling metadata or creating anything that needs cleanup.
+    const timeout = this.parseReadyTimeout(timeoutSeconds ?? process.env[this.timeoutVariable]);
     const image = await docker.getImage(info.Config.Image).inspect();
-    const timeout = this.getReadyTimeout();
     const socket = info.Mounts.find(mount => mount.Destination === this.socketPath)!;
     const helper = await docker.createContainer({
       name: `mqdockerup-self-update-${info.Id}-${Date.now()}`,
@@ -210,21 +216,34 @@ export default class SelfUpdateService {
     }
     // Cleanup failures must not remove a working replacement or roll it back.
     await old.remove();
-    if (info.Image !== imageId) {
-      try { await docker.getImage(info.Image).remove(); }
-      catch (error: any) {
-        if (error.statusCode !== 409) console.warn("Could not remove previous self-update image:", error);
-      }
-    }
+    // The helper itself still runs the previous image, so this usually answers
+    // 409; the replacement removes it again after removing the helper.
+    if (info.Image !== imageId) await this.removeImage(docker, info.Image);
   }
 
+  /** The helper receives the configured readiness deadline through its environment. */
   public static getReadyTimeout(): number {
-    const seconds = Number(process.env[this.timeoutVariable] ?? 600);
-    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) throw new Error(`${this.timeoutVariable} must be between 1 and 3600 seconds`);
+    return this.parseReadyTimeout(process.env[this.timeoutVariable]);
+  }
+
+  /**
+   * Converts a readiness timeout in seconds to milliseconds.
+   * Empty values use the default; invalid values are rejected before any handoff.
+   */
+  public static parseReadyTimeout(value: unknown): number {
+    const seconds = value === undefined || value === null || value === "" ? this.defaultReadyTimeout : Number(value);
+    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) {
+      throw new Error(`The self-update timeout (main.selfUpdateTimeout) must be between 1 and 3600 seconds, got ${value}`);
+    }
     return seconds * 1000;
   }
 
-  /** Observe retained helpers from either the replacement or a restored predecessor. */
+  /**
+   * Observe retained helpers from either the replacement or a restored predecessor.
+   * Successful helpers are removed once this instance is ready; failed helpers are
+   * kept with their Docker logs, which are also copied into this instance's log.
+   * A failure is reported only once: by the instance started during that attempt.
+   */
   public static async finishHandoff(docker: Docker, reportFailure: () => Promise<void>, predecessorId?: string): Promise<void> {
     const selfId = this.getContainerId();
     if (!selfId) return;
@@ -233,23 +252,60 @@ export default class SelfUpdateService {
       const predecessor = info.Labels[this.helperLabel];
       if (predecessor !== selfId && predecessor !== predecessorId) continue;
       if (info.State === "created") continue;
-      const helper = docker.getContainer(info.Id);
-      const result = await helper.wait();
-      if (result.StatusCode === 0) {
+      try {
+        const helper = docker.getContainer(info.Id);
+        const result = await helper.wait();
         const helperInfo = await helper.inspect();
-        await helper.remove();
         const self = await docker.getContainer(selfId).inspect();
-        if (helperInfo.Image !== self.Image) {
-          try { await docker.getImage(helperInfo.Image).remove(); }
-          catch (error: any) {
-            if (error.statusCode !== 409) console.warn("Could not remove previous self-update image:", error);
-          }
+        if (result.StatusCode === 0) {
+          await helper.remove();
+          if (helperInfo.Image !== self.Image) await this.removeImage(docker, helperInfo.Image);
+          continue;
         }
-      } else {
-        console.error(`Self-update failed; retained helper ${info.Id} (exit ${result.StatusCode}). Inspect its Docker logs for details.`);
+        console.error(`Self-update failed; retained helper ${info.Id} (exit ${result.StatusCode}). Remove it with "docker rm ${info.Id}" after inspecting its logs.`);
+        // Earlier failures were already reported by the instance that observed them.
+        const finished = Date.parse(helperInfo.State?.FinishedAt ?? "");
+        const started = Date.parse(self.State?.StartedAt ?? "");
+        if (finished < started) continue;
+        const logs = await this.getLogs(helper);
+        if (logs) console.error(`Self-update helper ${info.Id} log:\n${logs}`);
         await reportFailure();
+      } catch (error) {
+        console.error(`Could not reconcile self-update helper ${info.Id}:`, error);
       }
     }
+  }
+
+  private static async removeImage(docker: Docker, image: string): Promise<void> {
+    try {
+      await docker.getImage(image).remove();
+    } catch (error: any) {
+      // 409: still used by another container; 404: already removed by the helper.
+      if (![404, 409].includes(error.statusCode)) console.warn("Could not remove previous self-update image:", error);
+    }
+  }
+
+  private static async getLogs(helper: Docker.Container): Promise<string> {
+    try {
+      return this.decodeLogs(await helper.logs({stdout: true, stderr: true, follow: false, tail: 200}) as unknown as Buffer | string).trim();
+    } catch (error) {
+      console.warn("Could not read self-update helper logs:", error);
+      return "";
+    }
+  }
+
+  /** Strips Docker's 8-byte stream headers from non-TTY container logs. */
+  public static decodeLogs(raw: Buffer | string): string {
+    if (typeof raw === "string") return raw;
+    let text = "";
+    let offset = 0;
+    while (offset + 8 <= raw.length && raw[offset] <= 2 && raw.readUInt8(offset + 1) === 0) {
+      const size = raw.readUInt32BE(offset + 4);
+      if (offset + 8 + size > raw.length) break;
+      text += raw.toString("utf8", offset + 8, offset + 8 + size);
+      offset += 8 + size;
+    }
+    return text + raw.toString("utf8", offset);
   }
 
   public static async waitUntilRunning(container: Docker.Container): Promise<void> {

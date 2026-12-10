@@ -16,6 +16,7 @@ import DockerService from "../src/services/DockerService";
 import HomeassistantService from "../src/services/HomeassistantService";
 import PullProgressService from "../src/services/PullProgressService";
 import SelfUpdateService from "../src/services/SelfUpdateService";
+import ConfigService from "../src/services/ConfigService";
 
 describe("DockerService update progress lifecycle", () => {
   const info = { Id: "old", Name: "/example", Image: "image-id", Config: { Image: "example:latest" }, HostConfig: {}, State: { Running: true } };
@@ -104,13 +105,24 @@ describe("DockerService update progress lifecycle", () => {
   });
   test("self-update delegates to a helper without stopping its own process", async () => {
     jest.spyOn(SelfUpdateService, "isSelf").mockReturnValue(true);
+    jest.spyOn(ConfigService, "getConfig").mockReturnValue({main: {selfUpdateTimeout: "900"}});
     const start = jest.spyOn(SelfUpdateService, "start").mockResolvedValue();
     const { operation } = await begin();
     finish(null);
     await operation;
-    expect(start).toHaveBeenCalledWith(DockerService.docker, info);
+    expect(start).toHaveBeenCalledWith(DockerService.docker, info, "900");
     expect(old.stop).not.toHaveBeenCalled();
     expect(DockerService.docker.createContainer).not.toHaveBeenCalled();
+  });
+  test("an invalid self-update timeout aborts before pulling", async () => {
+    jest.spyOn(SelfUpdateService, "isSelf").mockReturnValue(true);
+    jest.spyOn(ConfigService, "getConfig").mockReturnValue({main: {selfUpdateTimeout: "soon"}});
+    const start = jest.spyOn(SelfUpdateService, "start").mockResolvedValue();
+    await DockerService.updateContainer("old");
+    expect(pull).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(HomeassistantService.publishAbortUpdateMessage).toHaveBeenCalledWith(info, {});
+    expect(DockerService.selfUpdateContainerId).toBeUndefined();
   });
   test("helper creation failure clears active progress without stopping this instance", async () => {
     jest.spyOn(SelfUpdateService, "isSelf").mockReturnValue(true);

@@ -43,6 +43,7 @@ The main configuration is specified in the `main` section of `config.yaml`:
 | `containerCheckOnChanges` | `MAIN_CONTAINERCHECKONCHANGES` | `boolean` | `true` | Trigger a container check when Docker emits container lifecycle events (`create`, `start`, `stop`, `destroy`, etc.). Set to `false` to only use the interval check. Recommended for environments with many containers to reduce MQTT message traffic. |
 |    `updateCheckInterval` |  `MAIN_UPDATECHECKINTERVAL`   | `string` |  `""`   | The interval at which updates are checked and published/republished to the MQTT broker, must be in the format`[number][unit]`, where `[number]` is a positive integer and [`[unit]`](#unit) <br> (same of containerCheckInterval if `""`). |
 |                 `prefix` |         `MAIN_PREFIX`         | `string` |  `""`   | Parameter specifies a prefix to add to the MQTT topic when publishing updates. Enabling you to have multiple instances of MqDockerUp publishing to the same MQTT broker without conflicts.                                            |
+|      `selfUpdateTimeout` |    `MAIN_SELFUPDATETIMEOUT`    |  `int`   |  `600`  | Seconds the new MqDockerUp container may take to become ready during a [self-update](#self-update) (1 to 3600). If it is not ready in time, the update is rolled back to the previous container. Increase it on slow hosts (e.g. ARM boards). |
 
 > [!WARNING]
 > **Breaking change in v2.2.0:** `mqtt.haLegacy`/`MQTT_HALEGACY` has been removed. The update entity now always uses the Home Assistant 2024.11+ format (`in_progress`/`update_percentage`). Home Assistant versions older than 2024.11 are no longer supported; the option is ignored with a warning if still set.
@@ -53,6 +54,12 @@ The main configuration is specified in the `main` section of `config.yaml`:
 > * `main.imageUpdateInterval`/`MAIN_IMAGEUPDATEINTERVAL`  is now `main.updateCheckInterval`/`MAIN_UPDATECHECKINTERVAL`. 
 
 
+
+### <a name="self-update"></a>Self-update
+
+MqDockerUp can update its own container from Home Assistant like any other container. This requires the Docker socket to be bind-mounted (`/var/run/docker.sock`) and the container must not use `--rm`/`AutoRemove`; persist `/app/data` so the database survives the replacement.
+
+The update runs in a short-lived helper container (`mqdockerup-self-update-...`) that stops the current container, creates its replacement with the same settings and the new image's defaults, and waits up to `main.selfUpdateTimeout` seconds for it to connect to MQTT. If the replacement fails, the previous container is restored and Home Assistant offers the update again. A failed helper is kept for diagnosis (`docker logs <helper>`) and its log is also written to the restored MqDockerUp log; remove it with `docker rm` afterwards. A successful helper and the previous image are removed automatically.
 
 ### <a name="Unit"></a>`[Unit]`
 
@@ -143,6 +150,7 @@ main:
   containerCheckOnChanges: true
   updateCheckInterval: ""
   prefix: ""
+  selfUpdateTimeout: 600
 mqtt:
   connectionUri: "mqtt://127.0.0.1:1883"
   topic: "mqdockerup"

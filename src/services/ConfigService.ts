@@ -47,6 +47,7 @@ export default class ConfigService {
           containerCheckOnChanges: true,
           updateCheckInterval: "",
           prefix: "",
+          selfUpdateTimeout: 600, // Seconds the replacement may take to become ready during a self-update
         },
         mqtt: {
           connectionUri: "mqtt://localhost:1883",

@@ -10,6 +10,7 @@ import axios, { AxiosInstance } from 'axios';
 import {mqttClient} from "../index";
 import PullProgressService from "./PullProgressService";
 import SelfUpdateService from "./SelfUpdateService";
+import ConfigService from "./ConfigService";
 
 /**
  * Represents a Docker service for managing Docker containers and images.
@@ -330,6 +331,11 @@ export default class DockerService {
     }
   }
 
+  /** The configured readiness deadline (seconds) for a self-update replacement. */
+  private static getSelfUpdateTimeout(): unknown {
+    return ConfigService.getConfig()?.main?.selfUpdateTimeout;
+  }
+
   public static async updateContainer(containerId: string) {
     if (this.updatingContainers.includes(containerId)) {
       return;
@@ -368,6 +374,8 @@ export default class DockerService {
             throw new Error("Other container updates must finish before updating MqDockerUp");
           }
           this.selfUpdateContainerId = containerId;
+          // Reject an invalid readiness timeout before pulling anything.
+          SelfUpdateService.parseReadyTimeout(DockerService.getSelfUpdateTimeout());
         }
         const oldImageId = info.Image;
         const image = info.Config.Image;
@@ -406,7 +414,7 @@ export default class DockerService {
                   await HomeassistantService.publishUpdateProgressMessage(info, mqttClient, reliableProgress ? 100 : null, true);
 
                   if (SelfUpdateService.isSelf(info)) {
-                    await SelfUpdateService.start(DockerService.docker, info);
+                    await SelfUpdateService.start(DockerService.docker, info, DockerService.getSelfUpdateTimeout());
                     resolve();
                     return;
                   }

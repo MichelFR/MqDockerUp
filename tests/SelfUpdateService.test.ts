@@ -213,7 +213,7 @@ describe("SelfUpdateService", () => {
   test.each([0, 1, 137])("reconciles helper exit %s without losing failure logs", async status => {
     jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
     jest.spyOn(console, "error").mockImplementation(() => {});
-    const helper = {wait: jest.fn().mockResolvedValue({StatusCode: status}), inspect: jest.fn().mockResolvedValue({Image: "old-image"}), remove: jest.fn()};
+    const helper = {wait: jest.fn().mockResolvedValue({StatusCode: status}), inspect: jest.fn().mockResolvedValue({Image: "old-image"}), remove: jest.fn(), logs: jest.fn().mockResolvedValue("")};
     docker.listContainers = jest.fn().mockResolvedValue([{Id: "helper", Labels: {"mqdockerup.self_update": id}}, {Id: "unrelated", Labels: {"mqdockerup.self_update": "other"}}]);
     docker.getContainer.mockImplementation((value: string) => value === "helper" ? helper : old);
     const abort = jest.fn();
@@ -245,5 +245,63 @@ describe("SelfUpdateService", () => {
       if (original === undefined) delete process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT;
       else process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT = original;
     }
+  });
+
+  test("copies a fresh helper failure log into this instance's log and reports it once", async () => {
+    jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
+    const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+    const frame = (stream: number, text: string) => Buffer.concat([Buffer.from([stream, 0, 0, 0, 0, 0, 0, Buffer.byteLength(text)]), Buffer.from(text)]);
+    const helper = {wait: jest.fn().mockResolvedValue({StatusCode: 1}), remove: jest.fn(),
+      inspect: jest.fn().mockResolvedValue({Image: "old-image", State: {FinishedAt: "2026-01-01T00:01:00Z"}}),
+      logs: jest.fn().mockResolvedValue(Buffer.concat([frame(1, "replacing\n"), frame(2, "rollback: start failed\n")]))};
+    info.State.StartedAt = "2026-01-01T00:00:30Z";
+    docker.listContainers = jest.fn().mockResolvedValue([{Id: "helper", Labels: {"mqdockerup.self_update": id}}]);
+    docker.getContainer.mockImplementation((value: string) => value === "helper" ? helper : old);
+    const abort = jest.fn();
+    await SelfUpdateService.finishHandoff(docker, abort);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(helper.remove).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledWith("Self-update helper helper log:\nreplacing\nrollback: start failed");
+
+    // A later restart of the restored instance keeps the helper but does not report again.
+    info.State.StartedAt = "2026-01-02T00:00:00Z";
+    await SelfUpdateService.finishHandoff(docker, abort);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(helper.logs).toHaveBeenCalledTimes(1);
+    expect(helper.remove).not.toHaveBeenCalled();
+  });
+
+  test("one unreadable helper does not stop reconciling the others", async () => {
+    jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    const broken = {wait: jest.fn().mockRejectedValue(new Error("gone"))};
+    const helper = {wait: jest.fn().mockResolvedValue({StatusCode: 0}), inspect: jest.fn().mockResolvedValue({Image: "old-image"}), remove: jest.fn()};
+    docker.listContainers = jest.fn().mockResolvedValue([{Id: "broken", Labels: {"mqdockerup.self_update": id}}, {Id: "helper", Labels: {"mqdockerup.self_update": id}}]);
+    docker.getContainer.mockImplementation((value: string) => value === "broken" ? broken : value === "helper" ? helper : old);
+    docker.getImage().remove.mockRejectedValue({statusCode: 404});
+    await SelfUpdateService.finishHandoff(docker, jest.fn());
+    expect(helper.remove).toHaveBeenCalledTimes(1);
+    expect(docker.getImage).toHaveBeenCalledWith("old-image");
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  test("decodes multiplexed and raw helper logs", () => {
+    const frame = Buffer.concat([Buffer.from([2, 0, 0, 0, 0, 0, 0, 3]), Buffer.from("err")]);
+    expect(SelfUpdateService.decodeLogs(frame)).toBe("err");
+    expect(SelfUpdateService.decodeLogs(Buffer.from("plain text"))).toBe("plain text");
+    expect(SelfUpdateService.decodeLogs("tty")).toBe("tty");
+  });
+
+  test("passes the configured readiness timeout to the helper and rejects invalid values first", async () => {
+    jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
+    const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), start: jest.fn(), wait: jest.fn().mockResolvedValue({StatusCode: 0}), remove: jest.fn()};
+    docker.createContainer.mockResolvedValue(helper);
+    await SelfUpdateService.start(docker, info, "1200");
+    expect(docker.createContainer.mock.calls[0][0].Env).toEqual(["MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT=1200"]);
+    await expect(SelfUpdateService.start(docker, info, "later")).rejects.toThrow("main.selfUpdateTimeout");
+    expect(docker.createContainer).toHaveBeenCalledTimes(1);
+    expect(SelfUpdateService.parseReadyTimeout("")).toBe(600000);
+    expect(SelfUpdateService.parseReadyTimeout(300)).toBe(300000);
   });
 });
