@@ -1,7 +1,6 @@
 {
   "include": [
-    "src/**/*",
-    "tsconfig.json"
+    "src/**/*"
   ],
   "exclude": [
     "node_modules"
@@ -13,6 +12,8 @@
     "incremental": true,
     "composite": true,
     "outDir": "./dist",
+    "rootDir": "./src",
+    "tsBuildInfoFile": "./dist/tsconfig.tsbuildinfo",
     "target": "es2016",
     "module": "commonjs",
     "sourceMap": true,
