@@ -1,8 +1,9 @@
 import logger from "../services/LoggerService";
-import { ImageRegistryAdapter } from "./ImageRegistryAdapter";
+import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
 
 export class LscrAdapter extends ImageRegistryAdapter {
     private static readonly DOCKER_API_URL = 'https://hub.docker.com/v2/repositories';
+    private static readonly REGISTRY_API_URL = 'https://registry-1.docker.io/v2';
     private tag: string;
 
     constructor(image: string, tag: string = 'latest', accessToken?: string) {
@@ -52,5 +53,14 @@ export class LscrAdapter extends ImageRegistryAdapter {
             logger.error(`Failed to check for new lscr.io image digest: ${error}`);
             throw error;
         }
+    }
+
+    protected getRegistryLocation(): RegistryLocation {
+        // lscr.io redirects to Docker Hub's registry, which also hosts the images
+        return { baseUrl: LscrAdapter.REGISTRY_API_URL, repoPath: this.image.replace('lscr.io/', '') };
+    }
+
+    protected getRegistryAuthHeaders(location: RegistryLocation): Promise<Record<string, string>> {
+        return this.getDockerHubAuthHeaders(location);
     }
 }

@@ -5,6 +5,7 @@ import logger from "./LoggerService"
 import {ContainerInspectInfo, ImageInspectInfo} from "dockerode";
 import IgnoreService from "./IgnoreService";
 import TopicService from "./TopicService";
+import {DEFAULT_PLATFORM, VERSION_LABEL} from "../registry-factory/ImageRegistryAdapter";
 
 const config = ConfigService.getConfig();
 const packageJson = require("../../package");
@@ -355,6 +356,45 @@ export default class HomeassistantService {
   }
 
   /** Splits a container's image reference into repository and tag. */
+  /**
+   * Builds the installed/latest version strings for the Home Assistant update entity.
+   * Update detection stays digest based: whenever the digests differ the two
+   * strings differ as well, and both sides always use the same format.
+   * - Equal digests: the version label if present, otherwise "tag: digest".
+   * - Different digests with different labels: the labels.
+   * - Different digests with equal labels (rebuilt image): "label (digest)".
+   * - Different digests with a missing label on either side: "tag: digest".
+   */
+  public static formatUpdateVersions(
+    tag: string,
+    currentDigest: string,
+    newDigest: string,
+    installedLabel: string | null,
+    latestLabel: string | null
+  ): { installedVersion: string; latestVersion: string } {
+    const shortDigest = (digest: string) => digest.substring(0, 12);
+    const digestVersion = (digest: string) => `${tag}: ${shortDigest(digest)}`;
+
+    if (currentDigest === newDigest) {
+      const version = installedLabel || digestVersion(currentDigest);
+      return { installedVersion: version, latestVersion: version };
+    }
+
+    if (installedLabel && latestLabel) {
+      if (installedLabel !== latestLabel) {
+        return { installedVersion: installedLabel, latestVersion: latestLabel };
+      }
+      if (currentDigest && newDigest) {
+        return {
+          installedVersion: `${installedLabel} (${shortDigest(currentDigest)})`,
+          latestVersion: `${latestLabel} (${shortDigest(newDigest)})`,
+        };
+      }
+    }
+
+    return { installedVersion: digestVersion(currentDigest), latestVersion: digestVersion(newDigest) };
+  }
+
   private static splitImage(container: ContainerInspectInfo): { image: string; tag: string } {
     const [image, tag] = container.Config.Image.split(":");
     return { image, tag: tag || "latest" };
@@ -460,8 +500,22 @@ export default class HomeassistantService {
       logger.debug(`Could not find source repository for ${image}`);
     }
 
-    const installedVersion = `${tag}: ${currentDigest.substring(0, 12)}`;
-    const latestVersion = `${tag}: ${newDigest.substring(0, 12)}`;
+    const installedLabel = imageInfo?.Config?.Labels?.[VERSION_LABEL] || null;
+    let latestLabel = installedLabel;
+    // Without an installed label the versions fall back to digests anyway,
+    // so the registry is only asked when its answer can be shown.
+    if (installedLabel && currentDigest !== newDigest) {
+      const platform = {
+        os: imageInfo?.Os || DEFAULT_PLATFORM.os,
+        architecture: imageInfo?.Architecture || DEFAULT_PLATFORM.architecture,
+        variant: imageInfo?.Variant || undefined,
+      };
+      latestLabel = await DockerService.getImageVersionLabel(image, tag, newDigest, platform);
+    }
+
+    const { installedVersion, latestVersion } = this.formatUpdateVersions(
+      tag, currentDigest, newDigest, installedLabel, latestLabel
+    );
 
     const updatePayload = {
       installed_version: installedVersion,
