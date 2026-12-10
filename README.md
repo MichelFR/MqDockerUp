@@ -87,7 +87,7 @@ The MQTT configuration is specified in the `mqtt` section of `config.yaml`:
 | `maxReconnectDelay` | `MQTT_MAXRECONNECTDELAY` | `int` |          `300`          | The maximum time, in seconds, between reconnection attempts when disconnected from the MQTT broker.     |
 | `caFile` | `MQTT_CAFILE` | `string` | `""` | Path to a PEM certificate (CA or the broker's self-signed certificate) to trust for `mqtts://`/`wss://` brokers, in addition to the public root CAs. Ignored for `mqtt://`/`ws://`. |
 | `serverName` | `MQTT_SERVERNAME` | `string` | `""` | Hostname the broker certificate is verified against instead of the host in `connectionUri`, e.g. when connecting by IP to a broker whose certificate was issued for a hostname. |
-| `allowInvalidCerts` | `MQTT_ALLOWINVALIDCERTS` | `bool` | `false` | Skip TLS certificate verification for `mqtts://`/`wss://` brokers. Insecure: use only as a last resort, prefer `caFile`/`serverName`. Only `true` disables verification. |
+| `allowInvalidCerts` | `MQTT_ALLOWINVALIDCERTS` | `boolean` | `false` | Skip TLS certificate verification for `mqtts://`/`wss://` brokers. Insecure: use only as a last resort, prefer `caFile`/`serverName`. Only `true` disables verification. |
 
 > [!IMPORTANT]
 > **Upgrade note (TLS):** the broker certificate is now verified by default for `mqtts://` and `wss://` connections. The certificate must be valid and match the host in `connectionUri` (or `serverName`, if set).
@@ -170,6 +170,10 @@ mqtt:
   password: "12345678"
   connectTimeout: 60
   protocolVersion: 5
+  maxReconnectDelay: 300
+  caFile: ""
+  serverName: ""
+  allowInvalidCerts: false
 accessTokens:
   dockerhub: "" 
   github: ""
@@ -196,6 +200,7 @@ docker run -d \
   -e MAIN_CONTAINERCHECKONCHANGES=true \
   -e MAIN_UPDATECHECKINTERVAL="" \
   -e MAIN_PREFIX="" \
+  -e MAIN_SELFUPDATETIMEOUT=600 \
   -e MQTT_CONNECTIONURI="mqtt://127.0.0.1:1883" \
   -e MQTT_TOPIC="mqdockerup" \
   -e MQTT_DISCOVERYPREFIX="homeassistant" \
@@ -205,6 +210,10 @@ docker run -d \
   -e MQTT_PASSWORD="" \
   -e MQTT_CONNECTTIMEOUT=60 \
   -e MQTT_PROTOCOLVERSION=5 \
+  -e MQTT_MAXRECONNECTDELAY=300 \
+  -e MQTT_CAFILE="" \
+  -e MQTT_SERVERNAME="" \
+  -e MQTT_ALLOWINVALIDCERTS=false \
   -e ACCESSTOKENS_DOCKERHUB="" \
   -e ACCESSTOKENS_GITHUB="" \
   -e IGNORE_CONTAINERS="" \
@@ -232,6 +241,7 @@ services:
       MAIN_CONTAINERCHECKONCHANGES: true
       MAIN_UPDATECHECKINTERVAL: ""
       MAIN_PREFIX: ""
+      MAIN_SELFUPDATETIMEOUT: 600
       MQTT_CONNECTIONURI: "mqtt://127.0.0.1:1883"
       MQTT_TOPIC: "mqdockerup"
       MQTT_DISCOVERYPREFIX: "homeassistant"
@@ -241,6 +251,10 @@ services:
       MQTT_PASSWORD: ""
       MQTT_CONNECTTIMEOUT: 60
       MQTT_PROTOCOLVERSION: 5
+      MQTT_MAXRECONNECTDELAY: 300
+      MQTT_CAFILE: ""
+      MQTT_SERVERNAME: ""
+      MQTT_ALLOWINVALIDCERTS: false
       ACCESSTOKENS_DOCKERHUB: ""
       ACCESSTOKENS_GITHUB: ""
       IGNORE_CONTAINERS: ""

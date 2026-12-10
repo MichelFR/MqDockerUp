@@ -99,6 +99,16 @@ describe("SelfUpdateService", () => {
     if (!["stop", "rename", "disconnect", "create"].includes(failure)) expect(replacement.remove).toHaveBeenCalledWith({force: true});
   });
 
+  test("keeps the failed replacement's log before rolling back", async () => {
+    (SelfUpdateService.waitUntilRunning as jest.Mock).mockRejectedValue(new Error("Self-update replacement failed to stay running"));
+    replacement.logs = jest.fn().mockResolvedValue("Could not read MQTT caFile '/certs/ca.pem': ENOENT\n");
+    const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    await expect(SelfUpdateService.replace(docker, id, imageId)).rejects.toThrow("failed to stay running");
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Could not read MQTT caFile '/certs/ca.pem'"));
+    expect(replacement.logs.mock.invocationCallOrder[0]).toBeLessThan(replacement.remove.mock.invocationCallOrder[0]);
+    expect(old.start).toHaveBeenCalled();
+  });
+
   test("cleanup failure leaves a working replacement alone", async () => {
     old.remove.mockRejectedValue(new Error("cleanup failed"));
     await expect(SelfUpdateService.replace(docker, id, imageId)).rejects.toThrow("cleanup failed");

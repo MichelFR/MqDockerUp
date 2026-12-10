@@ -205,7 +205,14 @@ export default class SelfUpdateService {
       const recover = async (step: string, action: () => Promise<unknown>) => {
         try { await action(); } catch (recoveryError) { failures.push(`${step}: ${recoveryError}`); }
       };
-      if (replacement) await recover("remove replacement", () => replacement!.remove({force: true}));
+      if (replacement) {
+        // Keep the replacement's own error (e.g. an unreadable MQTT caFile or a
+        // TLS failure) before removing it; this helper's log is copied into the
+        // restored predecessor's log by finishHandoff.
+        const logs = await this.getLogs(replacement);
+        if (logs) console.error(`Self-update replacement ${replacement.id} log:\n${logs}`);
+        await recover("remove replacement", () => replacement!.remove({force: true}));
+      }
       if (renamed) await recover("restore name", () => old.rename({name}));
       for (const network of disconnected) {
         await recover(`restore network ${network}`, () => docker.getNetwork(network).connect({Container: containerId, EndpointConfig: endpoints[network]}));
