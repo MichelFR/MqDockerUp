@@ -132,7 +132,9 @@ const refreshContainer = async (containerId: string, renamed = false): Promise<v
       if (stored) {
         try {
           const current = await DockerService.docker.getContainer(stored.name).inspect();
-          if (current.Id !== containerId) {
+          // Keep the shared topics only for a monitored container under the same name;
+          // an ignored successor must not inherit the removed container's entities.
+          if (current.Id !== containerId && await DockerService.getMonitoredContainer(current.Id)) {
             await DatabaseService.deleteContainer(containerId);
             return;
           }
