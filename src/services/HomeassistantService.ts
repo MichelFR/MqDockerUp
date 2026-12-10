@@ -6,6 +6,7 @@ import {ContainerInspectInfo, ImageInspectInfo} from "dockerode";
 import IgnoreService from "./IgnoreService";
 import TopicService from "./TopicService";
 import {DEFAULT_PLATFORM, VERSION_LABEL} from "../registry-factory/ImageRegistryAdapter";
+import SelfUpdateService from "./SelfUpdateService";
 
 const config = ConfigService.getConfig();
 const packageJson = require("../../package");
@@ -461,7 +462,9 @@ export default class HomeassistantService {
 
     let imageInfo: ImageInspectInfo | null = null;
     try {
-      imageInfo = await DockerService.getImageInfo(image + ":" + tag);
+      // A failed self-update has already moved the tag. Report the image
+      // actually running in the restored predecessor, not the pulled candidate.
+      imageInfo = await DockerService.getImageInfo(SelfUpdateService.isSelf(container) ? container.Image : image + ":" + tag);
     } catch (error: any) {
       // Image no longer exists locally (e.g. pruned while the container is
       // stopped) — skip this container instead of crashing the whole app.

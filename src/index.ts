@@ -7,6 +7,7 @@ import MigrationService from "./services/MigrationService";
 import TimeService from "./services/TimeService";
 import logger from "./services/LoggerService"
 import MqttTlsService, { MqttTlsOptions } from "./services/MqttTlsService";
+import SelfUpdateService from "./services/SelfUpdateService";
 const _ = require('lodash');
 
 require('source-map-support').install();
@@ -26,6 +27,23 @@ try {
   logger.error(error instanceof Error ? error.message : String(error));
   process.exit(1);
 }
+
+// Forget the predecessor before any Docker event can clear its discovery.
+const predecessorId = process.env[SelfUpdateService.predecessorVariable];
+SelfUpdateService.predecessorContainerId = predecessorId && /^[a-f0-9]{64}$/.test(predecessorId) ? predecessorId : undefined;
+delete process.env[SelfUpdateService.predecessorVariable];
+let handoffPending = false;
+const discoveryHandoff = (async () => {
+  if (!predecessorId || !/^[a-f0-9]{64}$/.test(predecessorId)) return;
+  try {
+    await DockerService.docker.getContainer(predecessorId).inspect();
+    handoffPending = true;
+    await DatabaseService.deleteContainer(predecessorId);
+  } catch (error: any) {
+    // The Docker env survives restarts, but a completed handoff does not.
+    if (error.statusCode !== 404) logger.error("Self-update discovery handoff failed:", error);
+  }
+})();
 
 const client = mqtt.connect(config.mqtt.connectionUri, {
   username: config.mqtt.username,
@@ -64,10 +82,17 @@ const getStoredContainers = (): Promise<any[]> =>
   });
 
 /** Removes containers from Home Assistant that are in the database but no longer exist in Docker. */
-const removeVanishedContainers = async (existingContainerIds: string[]): Promise<void> => {
+const removeVanishedContainers = async (containers: any[]): Promise<void> => {
   logger.info("Checking for removed containers...");
   for (const stored of await getStoredContainers()) {
-    if (!existingContainerIds.includes(stored.id)) {
+    if (stored.id === SelfUpdateService.predecessorContainerId) continue;
+    if (!containers.some(container => container.Id === stored.id)) {
+      // A rollback reuses the same name and retained discovery topics. Forget
+      // only the failed replacement's DB rows, not the restored instance's topics.
+      if (containers.some(container => container.Name?.replace(/^\//, "") === stored.name?.replace(/^\//, ""))) {
+        await DatabaseService.deleteContainer(stored.id);
+        continue;
+      }
       await HomeassistantService.removeContainer(client, stored.id);
       logger.info(`Removed missing container ${stored.name} from Home Assistant and database.`);
     }
@@ -79,7 +104,7 @@ const checkAndPublishContainerMessages = async (): Promise<void> => {
   logger.info("Checking for containers...");
   const containers = await DockerService.listContainers();
 
-  await removeVanishedContainers(containers.map((container) => container.Id));
+  await removeVanishedContainers(containers);
   await HomeassistantService.publishAvailability(client, true);
   await HomeassistantService.publishConfigMessages(client, containers);
   await HomeassistantService.publishContainerMessages(client, containers);
@@ -104,6 +129,8 @@ const checkAndPublishImageUpdateMessages = async (): Promise<void> => {
  */
 const refreshContainer = async (containerId: string, renamed = false): Promise<void> => {
   try {
+    await discoveryHandoff;
+    if (containerId === predecessorId) return;
     if (renamed) {
       // Topics are keyed by container name; clear the ones under the old name.
       await HomeassistantService.removeContainer(client, containerId);
@@ -112,8 +139,24 @@ const refreshContainer = async (containerId: string, renamed = false): Promise<v
     const container = await DockerService.getMonitoredContainer(containerId);
     if (container) {
       await HomeassistantService.publishContainer(client, container);
-    } else if (await HomeassistantService.removeContainer(client, containerId)) {
-      logger.info(`Removed missing container ${containerId.substring(0, 12)} from Home Assistant and database.`);
+    } else {
+      const stored = (await getStoredContainers()).find(container => container.id === containerId);
+      if (stored) {
+        try {
+          const current = await DockerService.docker.getContainer(stored.name).inspect();
+          // Keep the shared topics only for a monitored container under the same name;
+          // an ignored successor must not inherit the removed container's entities.
+          if (current.Id !== containerId && await DockerService.getMonitoredContainer(current.Id)) {
+            await DatabaseService.deleteContainer(containerId);
+            return;
+          }
+        } catch (error: any) {
+          if (error.statusCode !== 404) throw error;
+        }
+      }
+      if (await HomeassistantService.removeContainer(client, containerId)) {
+        logger.info(`Removed missing container ${containerId.substring(0, 12)} from Home Assistant and database.`);
+      }
     }
   } catch (error) {
     logger.error(`Failed to refresh container ${containerId.substring(0, 12)}:`, error);
@@ -123,6 +166,7 @@ const refreshContainer = async (containerId: string, renamed = false): Promise<v
 // The connect handler runs again on every reconnect; the intervals must
 // only be created once or the sweeps multiply.
 let intervalsStarted = false;
+let observingHandoff = false;
 
 const startContainerCheckingInterval = () => {
   logger.verbose(`Setting up startContainerCheckingInterval with value ${config.main.containerCheckInterval}`);
@@ -150,7 +194,7 @@ const commands: Record<string, { run: (containerId: string) => Promise<unknown>;
 };
 
 // Connected to MQTT broker
-client.on('connect', async function () {
+const reconcileConnection = async (): Promise<void> => {
   logger.info('MQTT client successfully connected');
   isConnected = true;
 
@@ -158,33 +202,92 @@ client.on('connect', async function () {
   // everything has to be published again.
   HomeassistantService.resetPublishCache();
 
-  await HomeassistantService.publishAvailability(client, true);
+  await discoveryHandoff;
 
-  // One-off cleanup of legacy (image-based) discovery topics before publishing
-  // the current container-based ones, so upgrading instances don't keep
-  // orphaned Home Assistant entities.
-  MigrationService.runStartupMigrations(client);
+  // A failing sweep must neither skip the command subscription (and with it the
+  // self-update readiness mark, causing a needless rollback) nor the intervals.
+  try {
+    await HomeassistantService.publishAvailability(client, true);
+
+    // One-off cleanup of legacy (image-based) discovery topics before publishing
+    // the current container-based ones, so upgrading instances don't keep
+    // orphaned Home Assistant entities.
+    MigrationService.runStartupMigrations(client);
+  } catch (error) {
+    logger.error("Could not publish startup availability:", error);
+  }
 
   if (config?.ignore?.containers == "*") {
     logger.warn('Skipping setup of container checking cause all containers is ignored `ignore.containers="*"`.')
   } else {
-    await checkAndPublishContainerMessages();
+    try {
+      await checkAndPublishContainerMessages();
+    } catch (error) {
+      logger.error("Container check failed:", error);
+    }
     if (!intervalsStarted) startContainerCheckingInterval();
   }
 
+  // A successful self-replacement completes even when its registry cannot
+  // provide version metadata. Do not leave HA's progress active until a lookup.
+  if (handoffPending) {
+    try {
+      const selfId = SelfUpdateService.getContainerId();
+      if (selfId) {
+        const self = await DockerService.docker.getContainer(selfId).inspect();
+        await HomeassistantService.publishUpdateProgressMessage(self, client, 100, false);
+      }
+      handoffPending = false;
+    } catch (error) {
+      logger.error("Could not publish self-update completion:", error);
+    }
+  }
+
+  client.subscribe(Object.keys(commands).map((command) => `${baseTopic}/${command}`), (error, granted) => {
+    if (error || granted?.some(subscription => subscription.qos === 128)) {
+      logger.error("Failed to subscribe to container commands:", error);
+      return;
+    }
+    if (client.connected) {
+      try { SelfUpdateService.markReady(); }
+      catch (error) { logger.error("Could not mark self-update readiness:", error); }
+      if (!observingHandoff) {
+        observingHandoff = true;
+        SelfUpdateService.finishHandoff(DockerService.docker, async () => {
+          const selfId = SelfUpdateService.getContainerId();
+          if (!selfId) return;
+          logger.error("MqDockerUp self-update failed and was rolled back; the previous version is running again.");
+          // Clear HA's progress, then republish the versions of the restored
+          // image so the update is offered again instead of looking installed.
+          await HomeassistantService.publishAbortUpdateMessage(selfId, client);
+          await HomeassistantService.publishImageUpdateMessage(selfId, client);
+        }, predecessorId).catch(error => logger.error("Could not reconcile self-update helper:", error));
+      }
+    }
+  });
+
+  // Registry checks can take much longer than local discovery. Command
+  // subscriptions must be ready before they can block the self-update handoff.
   if (config?.ignore?.updates == "*") {
     logger.warn('Skipping setup of image update checking cause all containers update is ignored `ignore.updates="*"`.')
   } else {
-    await checkAndPublishImageUpdateMessages();
+    try {
+      await checkAndPublishImageUpdateMessages();
+    } catch (error) {
+      logger.error("Image update check failed:", error);
+    }
     if (!intervalsStarted) startImageCheckingInterval();
   }
   intervalsStarted = true;
+};
 
-  client.subscribe(Object.keys(commands).map((command) => `${baseTopic}/${command}`));
+client.on('connect', () => {
+  return reconcileConnection().catch(error => logger.error("MQTT startup reconciliation failed:", error));
 });
 
 client.on('close', () => {
   isConnected = false;
+  SelfUpdateService.clearReady();
 });
 
 // Connection errors (e.g. "connack timeout") are recoverable: mqtt.js reconnects
@@ -280,13 +383,14 @@ const exitHandler = async (exitCode: number, error?: any) => {
   isExiting = true;
 
   try {
+    SelfUpdateService.clearReady();
     logger.info("Shutting down MqDockerUp...");
 
     if (isConnected) {
       await HomeassistantService.publishAvailability(client, false);
     }
 
-    const updatingContainers = DockerService.updatingContainers;
+    const updatingContainers = DockerService.updatingContainers.filter(id => id !== SelfUpdateService.handoffContainerId);
 
     if (updatingContainers.length > 0) {
       logger.warn(

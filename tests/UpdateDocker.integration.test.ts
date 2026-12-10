@@ -22,7 +22,7 @@ import PullProgressService from "../src/services/PullProgressService";
 const describeDocker = process.env.MQDOCKERUP_DOCKER_TEST === "1" ? describe : describe.skip;
 describeDocker("update lifecycle with a real Docker daemon", () => {
   const image = "httpd:2.4-alpine";
-  const name = "codex-progress-integration-test";
+  const name = "mqdockerup-test-progress-integration";
   const docker = DockerService.docker;
   let ownsImage = false;
   let current: any;
@@ -110,7 +110,7 @@ describeDocker("update lifecycle with a real Docker daemon", () => {
 
   test("a real failed start restores the previous container and clears progress", async () => {
     jest.clearAllMocks();
-    const old = await create(["/codex-nonexistent-executable"]);
+    const old = await create(["/mqdockerup-test-nonexistent-executable"]);
     await DockerService.updateContainer(old.id);
     expect((await docker.getContainer(name).inspect()).Id).toBe(old.id);
     expect(HomeassistantService.publishAbortUpdateMessage).toHaveBeenCalledTimes(1);
