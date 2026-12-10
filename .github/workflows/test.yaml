@@ -51,9 +51,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            load: true
           - platform: linux/arm64
-            load: false
 
     steps:
       - name: Checkout
@@ -71,15 +69,14 @@ jobs:
         with:
           context: .
           push: false
-          load: ${{ matrix.load }}
+          load: true
           platforms: ${{ matrix.platform }}
           tags: mqdockerup:ci
           cache-from: type=gha
 
       - name: Smoke test node:sqlite
-        if: matrix.load
         run: |
-          docker run --rm --entrypoint sh mqdockerup:ci -c '
+          docker run --rm --platform ${{ matrix.platform }} --entrypoint sh mqdockerup:ci -c '
             set -e
             cd "$(mktemp -d)"
             node -e "
@@ -96,9 +93,8 @@ jobs:
             if [ -s stderr.txt ]; then echo "unexpected stderr (e.g. ExperimentalWarning):"; cat stderr.txt; exit 1; fi'
 
       - name: Smoke test compiled app and self-update helper
-        if: matrix.load
         run: |
-          docker run --rm --entrypoint sh mqdockerup:ci -c '
+          docker run --rm --platform ${{ matrix.platform }} --entrypoint sh mqdockerup:ci -c '
             set -e
             test -f dist/index.js
             node -e "require(\"./dist/services/SelfUpdateService\").default.helperCommand().join(\" \") === \"dist/self-update.js\" || process.exit(1)"
