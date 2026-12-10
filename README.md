@@ -78,6 +78,15 @@ The MQTT configuration is specified in the `mqtt` section of `config.yaml`:
 |  `connectTimeout` | `MQTT_CONNECTTIMEOUT`  |   `int`   |          `60`           | The maximum time, in seconds, to wait for the broker to acknowledge the connection (CONNACK).                   |
 | `protocolVersion` | `MQTT_PROTOCOLVERSION` |   `int`   |           `5`           | The MQTT protocol version to use when connecting to the broker.                                         |
 | `maxReconnectDelay` | `MQTT_MAXRECONNECTDELAY` | `int` |          `300`          | The maximum time, in seconds, between reconnection attempts when disconnected from the MQTT broker.     |
+| `caFile` | `MQTT_CAFILE` | `string` | `""` | Path to a PEM certificate (CA or the broker's self-signed certificate) to trust for `mqtts://`/`wss://` brokers, in addition to the public root CAs. Ignored for `mqtt://`/`ws://`. |
+| `serverName` | `MQTT_SERVERNAME` | `string` | `""` | Hostname the broker certificate is verified against instead of the host in `connectionUri`, e.g. when connecting by IP to a broker whose certificate was issued for a hostname. |
+| `allowInvalidCerts` | `MQTT_ALLOWINVALIDCERTS` | `bool` | `false` | Skip TLS certificate verification for `mqtts://`/`wss://` brokers. Insecure: use only as a last resort, prefer `caFile`/`serverName`. Only `true` disables verification. |
+
+> [!IMPORTANT]
+> **Upgrade note (TLS):** the broker certificate is now verified by default for `mqtts://` and `wss://` connections. The certificate must be valid and match the host in `connectionUri` (or `serverName`, if set).
+> - **Self-signed broker / private CA:** set `caFile` to the broker's certificate or the CA that issued it (PEM). Public root CAs stay trusted, so `caFile` only needs your own certificate(s), not a full chain up to a public root.
+> - **Connecting by IP** (e.g. `mqtts://192.168.1.10:8883`) to a certificate issued for a hostname: additionally set `serverName` to that hostname (e.g. `mqtt.home.lan`). Verification stays fully enabled.
+> - **Last resort:** `allowInvalidCerts: true` disables certificate verification completely, which allows man-in-the-middle attacks on your MQTT credentials.
 
 
 

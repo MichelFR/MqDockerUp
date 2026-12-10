@@ -6,6 +6,7 @@ import DatabaseService from "./services/DatabaseService";
 import MigrationService from "./services/MigrationService";
 import TimeService from "./services/TimeService";
 import logger from "./services/LoggerService"
+import MqttTlsService, { MqttTlsOptions } from "./services/MqttTlsService";
 const _ = require('lodash');
 
 require('source-map-support').install();
@@ -15,6 +16,17 @@ const baseTopic: string = config.mqtt.topic;
 const availabilityTopic = `${baseTopic}/availability`;
 const isContainerCheckOnChangesEnabled = ConfigService.autoParseEnvVariable(config.main.containerCheckOnChanges) !== false;
 
+// Resolved before connecting (and before the exit handlers below exist), so a
+// misconfiguration such as an unreadable caFile ends with a clear message
+// instead of a raw stack trace on every container restart.
+let tlsOptions: MqttTlsOptions;
+try {
+  tlsOptions = MqttTlsService.getTlsOptions(config.mqtt);
+} catch (error) {
+  logger.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
+
 const client = mqtt.connect(config.mqtt.connectionUri, {
   username: config.mqtt.username,
   password: config.mqtt.password,
@@ -23,7 +35,7 @@ const client = mqtt.connect(config.mqtt.connectionUri, {
   connectTimeout: Number(ConfigService.autoParseEnvVariable(config.mqtt.connectTimeout) ?? 60) * 1000,
   clientId: config.mqtt.clientId,
   reconnectPeriod: 5000,
-  rejectUnauthorized: false,
+  ...tlsOptions,
   will: {
     topic: availabilityTopic,
     payload: "offline",
