@@ -2,6 +2,7 @@ import Docker from "dockerode";
 import {ContainerInspectInfo} from "dockerode";
 import {EventEmitter} from 'events';
 import {ImageRegistryAdapterFactory} from "../registry-factory/ImageRegistryAdapterFactory";
+import {ImagePlatform} from "../registry-factory/ImageRegistryAdapter";
 import logger from "./LoggerService";
 import IgnoreService from "./IgnoreService";
 import HomeassistantService from "./HomeassistantService";
@@ -175,17 +176,20 @@ export default class DockerService {
   }
 
   /**
-   * Gets the version label of the latest available image for the specified image name.
+   * Gets the org.opencontainers.image.version label of the registry image with the given digest.
+   * Lookups are cached per digest by the registry adapters.
    * @param imageName - The name of the Docker image.
    * @param tag - The tag of the Docker image.
+   * @param digest - The manifest (or index) digest of the image in the registry.
+   * @param platform - The platform of the local image, used to pick the manifest of multi-arch images.
+   * @returns A promise that resolves to the version label, or null if none could be found.
    */
-  public static async getImageVersionLabel(imageName: string, tag: string): Promise<string | null> {
+  public static async getImageVersionLabel(imageName: string, tag: string, digest: string, platform?: ImagePlatform): Promise<string | null> {
     try {
       let adapter = ImageRegistryAdapterFactory.getAdapter(imageName, tag);
-      return await adapter.getVersionLabel();
+      return await adapter.getVersionLabel(digest, platform);
     } catch (error: any) {
-      logger.error(imageName, tag);
-      logger.error(error);
+      logger.debug(`Failed to resolve version label for ${imageName}:${tag}: ${error?.message || error}`);
       return null;
     }
   }

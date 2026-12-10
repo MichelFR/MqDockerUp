@@ -1,6 +1,5 @@
 import logger from "../services/LoggerService";
-import { ImageRegistryAdapter } from "./ImageRegistryAdapter";
-import axios from "axios";
+import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
 
 export class DockerhubAdapter extends ImageRegistryAdapter {
     private static readonly DOCKER_API_URL = 'https://hub.docker.com/v2/repositories';
@@ -79,29 +78,11 @@ export class DockerhubAdapter extends ImageRegistryAdapter {
             .replace(`/tags/${this.tag}`, "");
     }
 
-    /**
-     * Resolves the org.opencontainers.image.version label of the tracked tag
-     * by fetching its manifest and config blob from Docker Hub's registry API
-     */
-    async getVersionLabel(): Promise<string | null> {
-        try {
-            const repoPath = this.getRepoPath();
-            const tokenResponse = await axios.get(
-                `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repoPath}:pull`
-            );
-            const headers = { Authorization: `Bearer ${tokenResponse.data.token}` };
+    protected getRegistryLocation(): RegistryLocation {
+        return { baseUrl: DockerhubAdapter.REGISTRY_API_URL, repoPath: this.getRepoPath() };
+    }
 
-            const indexResponse = await axios.get(`${DockerhubAdapter.REGISTRY_API_URL}/${repoPath}/manifests/${this.tag}`, {
-                headers: { ...headers, Accept: 'application/json' },
-            });
-
-            let configDigest = indexResponse.data?.config?.digest;
-            if (!configDigest) return null;
-
-            const configResponse = await axios.get(`${DockerhubAdapter.REGISTRY_API_URL}/${repoPath}/blobs/${configDigest}`, { headers });
-            return configResponse.data?.config?.Labels?.["org.opencontainers.image.version"] ?? null;
-        } catch (error) {
-            return null;
-        }
+    protected getRegistryAuthHeaders(location: RegistryLocation): Promise<Record<string, string>> {
+        return this.getDockerHubAuthHeaders(location);
     }
 }

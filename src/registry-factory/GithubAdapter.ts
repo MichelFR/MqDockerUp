@@ -1,6 +1,6 @@
 import ConfigService from "../services/ConfigService";
 import logger from "../services/LoggerService";
-import { ImageRegistryAdapter } from "./ImageRegistryAdapter";
+import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
 
 const config = ConfigService.getConfig();
 
@@ -42,13 +42,6 @@ export class GithubAdapter extends ImageRegistryAdapter {
         return `https://${registry}/v2/${user}/${image}/manifests/${this.tag}`;
     }
 
-    private getBlobUrl(digest: string): string {
-        const parts = this.image.split(':')[0].split('/');
-        const registry = parts[0];
-        const repoPath = parts.slice(1).join('/');
-        return `https://${registry}/v2/${repoPath}/blobs/${digest}`;
-    }
-
     async checkForNewDigest(): Promise<{ newDigest: string; }> {
         const accessTokenSet = !!config?.accessTokens?.github;
         if (accessTokenSet) {
@@ -68,23 +61,11 @@ export class GithubAdapter extends ImageRegistryAdapter {
         return { newDigest: "" };
     }
 
-    /**
-     * Resolves the org.opencontainers.image.version label of the tracked tag
-     * by fetching its manifest and config blob
-     */
-    async getVersionLabel(): Promise<string | null> {
-        try {
-            const indexResponse = await this.http.get(this.getImageUrl(), {
-                headers: { Accept: 'application/json' },
-            });
+    protected getRegistryLocation(): RegistryLocation | null {
+        // Same as checkForNewDigest: without a token the registry API is not queried
+        if (!config?.accessTokens?.github) return null;
 
-            let configDigest = indexResponse.data?.config?.digest;
-            if (!configDigest) return null;
-
-            const configResponse = await this.http.get(this.getBlobUrl(configDigest));
-            return configResponse.data?.config?.Labels?.["org.opencontainers.image.version"] ?? null;
-        } catch (error) {
-            return null;
-        }
+        const [registry, ...repoPath] = this.image.split(':')[0].split('/');
+        return { baseUrl: `https://${registry}/v2`, repoPath: repoPath.join('/') };
     }
 }
