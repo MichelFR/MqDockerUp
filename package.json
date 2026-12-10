@@ -11,6 +11,9 @@
   },
   "author": "Michel Ferreira Ribeiro",
   "license": "MIT",
+  "engines": {
+    "node": ">=26"
+  },
   "keywords": [
     "docker",
     "nodejs",
