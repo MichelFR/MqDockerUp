@@ -78,7 +78,22 @@ jobs:
 
       - name: Smoke test node:sqlite
         if: matrix.load
-        run: docker run --rm mqdockerup:ci node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(':memory:'); if (db.prepare('select 1 as x').get().x !== 1) process.exit(1); console.log('node:sqlite OK on', process.version)"
+        run: |
+          docker run --rm --entrypoint sh mqdockerup:ci -c '
+            set -e
+            cd "$(mktemp -d)"
+            node -e "
+              const db = require(\"/app/dist/services/DatabaseService\").default;
+              db.addContainer(\"c1\", \"web\", \"nginx\", \"latest\");
+              db.setMeta(\"k\", \"v\");
+              db.getContainer(\"c1\", (err, row) => {
+                if (err || row.image !== \"nginx\" || db.getMeta(\"k\") !== \"v\") process.exit(1);
+                db.close();
+                console.log(\"node:sqlite OK on\", process.version);
+              });
+            " 2>stderr.txt
+            test -f data/database.db
+            if [ -s stderr.txt ]; then echo "unexpected stderr (e.g. ExperimentalWarning):"; cat stderr.txt; exit 1; fi'
 
       - name: Smoke test compiled app and self-update helper
         if: matrix.load
