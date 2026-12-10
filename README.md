@@ -44,6 +44,7 @@ The main configuration is specified in the `main` section of `config.yaml`:
 | `containerCheckOnChanges` | `MAIN_CONTAINERCHECKONCHANGES` | `boolean` | `true` | Trigger a container check when Docker emits container lifecycle events (`create`, `start`, `stop`, `destroy`, etc.). Set to `false` to only use the interval check. Recommended for environments with many containers to reduce MQTT message traffic. |
 |    `updateCheckInterval` |  `MAIN_UPDATECHECKINTERVAL`   | `string` |  `""`   | The interval at which updates are checked and published/republished to the MQTT broker, must be in the format`[number][unit]`, where `[number]` is a positive integer and [`[unit]`](#unit) <br> (same of containerCheckInterval if `""`). |
 |                 `prefix` |         `MAIN_PREFIX`         | `string` |  `""`   | Parameter specifies a prefix to add to the MQTT topic when publishing updates. Enabling you to have multiple instances of MqDockerUp publishing to the same MQTT broker without conflicts.                                            |
+|      `selfUpdateTimeout` |    `MAIN_SELFUPDATETIMEOUT`    |  `int`   |  `600`  | Seconds the new MqDockerUp container may take to become ready during a [self-update](#self-update) (1 to 3600). If it is not ready in time, the update is rolled back to the previous container. Increase it on slow hosts (e.g. ARM boards). |
 
 > [!WARNING]
 > **Breaking change in v2.2.0:** `mqtt.haLegacy`/`MQTT_HALEGACY` has been removed. The update entity now always uses the Home Assistant 2024.11+ format (`in_progress`/`update_percentage`). Home Assistant versions older than 2024.11 are no longer supported; the option is ignored with a warning if still set.
@@ -54,6 +55,12 @@ The main configuration is specified in the `main` section of `config.yaml`:
 > * `main.imageUpdateInterval`/`MAIN_IMAGEUPDATEINTERVAL`  is now `main.updateCheckInterval`/`MAIN_UPDATECHECKINTERVAL`. 
 
 
+
+### <a name="self-update"></a>Self-update
+
+MqDockerUp can update its own container from Home Assistant like any other container. This requires the Docker socket to be bind-mounted (`/var/run/docker.sock`) and the container must not use `--rm`/`AutoRemove`; persist `/app/data` so the database survives the replacement.
+
+The update runs in a short-lived helper container (`mqdockerup-self-update-...`) that stops the current container, creates its replacement with the same settings and the new image's defaults, and waits up to `main.selfUpdateTimeout` seconds for it to connect to MQTT. If the replacement fails, the previous container is restored and Home Assistant offers the update again. A failed helper is kept for diagnosis (`docker logs <helper>`) and its log is also written to the restored MqDockerUp log; remove it with `docker rm` afterwards. A successful helper and the previous image are removed automatically.
 
 ### <a name="Unit"></a>`[Unit]`
 
@@ -79,6 +86,15 @@ The MQTT configuration is specified in the `mqtt` section of `config.yaml`:
 |  `connectTimeout` | `MQTT_CONNECTTIMEOUT`  |   `int`   |          `60`           | The maximum time, in seconds, to wait for the broker to acknowledge the connection (CONNACK).                   |
 | `protocolVersion` | `MQTT_PROTOCOLVERSION` |   `int`   |           `5`           | The MQTT protocol version to use when connecting to the broker.                                         |
 | `maxReconnectDelay` | `MQTT_MAXRECONNECTDELAY` | `int` |          `300`          | The maximum time, in seconds, between reconnection attempts when disconnected from the MQTT broker.     |
+| `caFile` | `MQTT_CAFILE` | `string` | `""` | Path to a PEM certificate (CA or the broker's self-signed certificate) to trust for `mqtts://`/`wss://` brokers, in addition to the public root CAs. Ignored for `mqtt://`/`ws://`. |
+| `serverName` | `MQTT_SERVERNAME` | `string` | `""` | Hostname the broker certificate is verified against instead of the host in `connectionUri`, e.g. when connecting by IP to a broker whose certificate was issued for a hostname. |
+| `allowInvalidCerts` | `MQTT_ALLOWINVALIDCERTS` | `boolean` | `false` | Skip TLS certificate verification for `mqtts://`/`wss://` brokers. Insecure: use only as a last resort, prefer `caFile`/`serverName`. Only `true` disables verification. |
+
+> [!IMPORTANT]
+> **Upgrade note (TLS):** the broker certificate is now verified by default for `mqtts://` and `wss://` connections. The certificate must be valid and match the host in `connectionUri` (or `serverName`, if set).
+> - **Self-signed broker / private CA:** set `caFile` to the broker's certificate or the CA that issued it (PEM). Public root CAs stay trusted, so `caFile` only needs your own certificate(s), not a full chain up to a public root.
+> - **Connecting by IP** (e.g. `mqtts://192.168.1.10:8883`) to a certificate issued for a hostname: additionally set `serverName` to that hostname (e.g. `mqtt.home.lan`). Verification stays fully enabled.
+> - **Last resort:** `allowInvalidCerts: true` disables certificate verification completely, which allows man-in-the-middle attacks on your MQTT credentials.
 
 
 
@@ -144,6 +160,7 @@ main:
   containerCheckOnChanges: true
   updateCheckInterval: ""
   prefix: ""
+  selfUpdateTimeout: 600
 mqtt:
   connectionUri: "mqtt://127.0.0.1:1883"
   topic: "mqdockerup"
@@ -154,6 +171,10 @@ mqtt:
   password: "12345678"
   connectTimeout: 60
   protocolVersion: 5
+  maxReconnectDelay: 300
+  caFile: ""
+  serverName: ""
+  allowInvalidCerts: false
 accessTokens:
   dockerhub: "" 
   github: ""
@@ -180,6 +201,7 @@ docker run -d \
   -e MAIN_CONTAINERCHECKONCHANGES=true \
   -e MAIN_UPDATECHECKINTERVAL="" \
   -e MAIN_PREFIX="" \
+  -e MAIN_SELFUPDATETIMEOUT=600 \
   -e MQTT_CONNECTIONURI="mqtt://127.0.0.1:1883" \
   -e MQTT_TOPIC="mqdockerup" \
   -e MQTT_DISCOVERYPREFIX="homeassistant" \
@@ -189,6 +211,10 @@ docker run -d \
   -e MQTT_PASSWORD="" \
   -e MQTT_CONNECTTIMEOUT=60 \
   -e MQTT_PROTOCOLVERSION=5 \
+  -e MQTT_MAXRECONNECTDELAY=300 \
+  -e MQTT_CAFILE="" \
+  -e MQTT_SERVERNAME="" \
+  -e MQTT_ALLOWINVALIDCERTS=false \
   -e ACCESSTOKENS_DOCKERHUB="" \
   -e ACCESSTOKENS_GITHUB="" \
   -e IGNORE_CONTAINERS="" \
@@ -216,6 +242,7 @@ services:
       MAIN_CONTAINERCHECKONCHANGES: true
       MAIN_UPDATECHECKINTERVAL: ""
       MAIN_PREFIX: ""
+      MAIN_SELFUPDATETIMEOUT: 600
       MQTT_CONNECTIONURI: "mqtt://127.0.0.1:1883"
       MQTT_TOPIC: "mqdockerup"
       MQTT_DISCOVERYPREFIX: "homeassistant"
@@ -225,6 +252,10 @@ services:
       MQTT_PASSWORD: ""
       MQTT_CONNECTTIMEOUT: 60
       MQTT_PROTOCOLVERSION: 5
+      MQTT_MAXRECONNECTDELAY: 300
+      MQTT_CAFILE: ""
+      MQTT_SERVERNAME: ""
+      MQTT_ALLOWINVALIDCERTS: false
       ACCESSTOKENS_DOCKERHUB: ""
       ACCESSTOKENS_GITHUB: ""
       IGNORE_CONTAINERS: ""

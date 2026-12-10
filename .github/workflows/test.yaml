@@ -41,3 +41,41 @@ jobs:
 
       - name: Run tests
         run: npx jest --ci
+
+  docker:
+    name: Docker build (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            load: true
+          - platform: linux/arm64
+            load: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: matrix.platform != 'linux/amd64'
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: ${{ matrix.load }}
+          platforms: ${{ matrix.platform }}
+          tags: mqdockerup:ci
+          cache-from: type=gha
+
+      - name: Smoke test native modules
+        if: matrix.load
+        run: docker run --rm mqdockerup:ci node -e "const D=require('better-sqlite3'); new D(':memory:').exec('select 1'); console.log('better-sqlite3 OK on', process.version)"
