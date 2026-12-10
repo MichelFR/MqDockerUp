@@ -269,7 +269,10 @@ export default class SelfUpdateService {
         if (finished < started) continue;
         const logs = await this.getLogs(helper);
         if (logs) console.error(`Self-update helper ${info.Id} log:\n${logs}`);
-        await reportFailure();
+        // Only a restored predecessor was rolled back. A replacement observing a
+        // failed helper is the running new version; only the helper's cleanup failed.
+        if (predecessor === selfId) await reportFailure();
+        else console.error(`Self-update to this container completed, but its helper failed afterwards; the previous container ${predecessor} may need to be removed manually.`);
       } catch (error) {
         console.error(`Could not reconcile self-update helper ${info.Id}:`, error);
       }

@@ -271,6 +271,23 @@ describe("SelfUpdateService", () => {
     expect(helper.remove).not.toHaveBeenCalled();
   });
 
+  test("a replacement whose helper failed after the handoff does not report a rollback", async () => {
+    const replacementId = "c".repeat(64);
+    jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(replacementId);
+    const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+    const helper = {wait: jest.fn().mockResolvedValue({StatusCode: 1}), remove: jest.fn(),
+      inspect: jest.fn().mockResolvedValue({Image: "old-image", State: {FinishedAt: "2026-01-01T00:01:00Z"}}),
+      logs: jest.fn().mockResolvedValue("could not remove old container\n")};
+    info.State.StartedAt = "2026-01-01T00:00:30Z";
+    docker.listContainers = jest.fn().mockResolvedValue([{Id: "helper", Labels: {"mqdockerup.self_update": id}}]);
+    docker.getContainer.mockImplementation((value: string) => value === "helper" ? helper : old);
+    const abort = jest.fn();
+    await SelfUpdateService.finishHandoff(docker, abort, id);
+    expect(abort).not.toHaveBeenCalled();
+    expect(helper.remove).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledWith("Self-update helper helper log:\ncould not remove old container");
+  });
+
   test("one unreadable helper does not stop reconciling the others", async () => {
     jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
     jest.spyOn(console, "error").mockImplementation(() => {});
