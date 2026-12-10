@@ -190,17 +190,27 @@ const reconcileConnection = async (): Promise<void> => {
 
   await discoveryHandoff;
 
-  await HomeassistantService.publishAvailability(client, true);
+  // A failing sweep must neither skip the command subscription (and with it the
+  // self-update readiness mark, causing a needless rollback) nor the intervals.
+  try {
+    await HomeassistantService.publishAvailability(client, true);
 
-  // One-off cleanup of legacy (image-based) discovery topics before publishing
-  // the current container-based ones, so upgrading instances don't keep
-  // orphaned Home Assistant entities.
-  MigrationService.runStartupMigrations(client);
+    // One-off cleanup of legacy (image-based) discovery topics before publishing
+    // the current container-based ones, so upgrading instances don't keep
+    // orphaned Home Assistant entities.
+    MigrationService.runStartupMigrations(client);
+  } catch (error) {
+    logger.error("Could not publish startup availability:", error);
+  }
 
   if (config?.ignore?.containers == "*") {
     logger.warn('Skipping setup of container checking cause all containers is ignored `ignore.containers="*"`.')
   } else {
-    await checkAndPublishContainerMessages();
+    try {
+      await checkAndPublishContainerMessages();
+    } catch (error) {
+      logger.error("Container check failed:", error);
+    }
     if (!intervalsStarted) startContainerCheckingInterval();
   }
 
@@ -231,7 +241,12 @@ const reconcileConnection = async (): Promise<void> => {
         observingHandoff = true;
         SelfUpdateService.finishHandoff(DockerService.docker, async () => {
           const selfId = SelfUpdateService.getContainerId();
-          if (selfId) await HomeassistantService.publishAbortUpdateMessage(selfId, client);
+          if (!selfId) return;
+          logger.error("MqDockerUp self-update failed and was rolled back; the previous version is running again.");
+          // Clear HA's progress, then republish the versions of the restored
+          // image so the update is offered again instead of looking installed.
+          await HomeassistantService.publishAbortUpdateMessage(selfId, client);
+          await HomeassistantService.publishImageUpdateMessage(selfId, client);
         }, predecessorId).catch(error => logger.error("Could not reconcile self-update helper:", error));
       }
     }
@@ -242,7 +257,11 @@ const reconcileConnection = async (): Promise<void> => {
   if (config?.ignore?.updates == "*") {
     logger.warn('Skipping setup of image update checking cause all containers update is ignored `ignore.updates="*"`.')
   } else {
-    await checkAndPublishImageUpdateMessages();
+    try {
+      await checkAndPublishImageUpdateMessages();
+    } catch (error) {
+      logger.error("Image update check failed:", error);
+    }
     if (!intervalsStarted) startImageCheckingInterval();
   }
   intervalsStarted = true;

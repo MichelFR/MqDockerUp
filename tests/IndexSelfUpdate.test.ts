@@ -13,6 +13,7 @@ describe("self-update discovery handoff on MQTT reconnect", () => {
     ["a".repeat(64), "normal"], ["invalid", "normal"], ["", "normal"],
     ["a".repeat(64), "database"], ["a".repeat(64), "inspect"], ["a".repeat(64), "stale"],
     ["a".repeat(64), "ready"], ["a".repeat(64), "observer"],
+    ["a".repeat(64), "sweep"], ["a".repeat(64), "report"],
     ["", "rollback"],
   ])("handles predecessor %s (%s) without deleting retained discovery", async (id, failure) => {
     process.env.MQDOCKERUP_PREDECESSOR_ID = id;
@@ -27,11 +28,12 @@ describe("self-update discovery handoff on MQTT reconnect", () => {
     const self = {predecessorVariable: "MQDOCKERUP_PREDECESSOR_ID", handoffContainerId: id, getContainerId: () => "b".repeat(64), markReady: jest.fn(), clearReady: jest.fn(), finishHandoff: jest.fn().mockResolvedValue(undefined)};
     if (failure === "ready") self.markReady.mockImplementation(() => { throw new Error("read-only data"); });
     if (failure === "observer") self.finishHandoff.mockRejectedValue(new Error("Docker unavailable"));
+    if (failure === "report") self.finishHandoff.mockImplementation(async (docker: any, report: () => Promise<void>) => report());
     const events = new EventEmitter();
-    const homeassistant = {resetPublishCache: jest.fn(), publishAvailability: jest.fn(), removeContainer: jest.fn(), publishAbortUpdateMessage: jest.fn(), publishUpdateProgressMessage: jest.fn(), publishConfigMessages: jest.fn(), publishContainerMessages: jest.fn()};
+    const homeassistant = {resetPublishCache: jest.fn(), publishAvailability: jest.fn(), removeContainer: jest.fn(), publishAbortUpdateMessage: jest.fn(), publishUpdateProgressMessage: jest.fn(), publishConfigMessages: jest.fn(), publishContainerMessages: jest.fn(), publishImageUpdateMessage: jest.fn()};
     const replacement = {Id: "b".repeat(64), Name: "/mqdockerup"};
     const config = {mqtt: {topic: "test", connectionUri: "mqtt://test"}, main: {containerCheckOnChanges: true}, logs: {level: "info"}, ignore: {containers: "*", updates: "*"}};
-    if (failure === "rollback") config.ignore.containers = "";
+    if (failure === "rollback" || failure === "sweep") config.ignore.containers = "";
     jest.spyOn(process, "on").mockImplementation((event: any, callback: any) => {signals[event] = callback; return process;});
     jest.spyOn(process, "exit").mockImplementation(() => undefined as never);
     jest.isolateModules(() => {
@@ -40,7 +42,7 @@ describe("self-update discovery handoff on MQTT reconnect", () => {
       jest.doMock("../src/services/LoggerService", () => ({__esModule: true, default: {info: jest.fn(), warn: jest.fn(), verbose: jest.fn(), error: jest.fn()}}));
       jest.doMock("../src/services/DatabaseService", () => ({__esModule: true, default: database}));
       jest.doMock("../src/services/HomeassistantService", () => ({__esModule: true, default: homeassistant}));
-      jest.doMock("../src/services/DockerService", () => ({__esModule: true, default: {events, listenToDockerEvents: jest.fn(), updatingContainers: [id, "other"], listContainers: jest.fn().mockResolvedValue([replacement]),
+      jest.doMock("../src/services/DockerService", () => ({__esModule: true, default: {events, listenToDockerEvents: jest.fn(), updatingContainers: [id, "other"], listContainers: jest.fn().mockImplementation(async () => { if (failure === "sweep") throw new Error("Docker busy"); return [replacement]; }),
         getMonitoredContainer: jest.fn((value) => value === "failed-replacement" ? Promise.resolve(null) : Promise.reject(new Error("not found"))),
         docker: {getContainer: jest.fn((value) => ({inspect: jest.fn().mockImplementation(async () => {
           if (failure === "stale" && value === id) throw {statusCode: 404};
@@ -74,6 +76,12 @@ describe("self-update discovery handoff on MQTT reconnect", () => {
       await jest.advanceTimersByTimeAsync(2000);
       expect(homeassistant.removeContainer).not.toHaveBeenCalled();
       expect(database.deleteContainer).toHaveBeenCalledTimes(2);
+    }
+    if (failure === "report") {
+      await jest.advanceTimersByTimeAsync(0);
+      expect(homeassistant.publishAbortUpdateMessage).toHaveBeenCalledWith("b".repeat(64), client);
+      expect(homeassistant.publishImageUpdateMessage).toHaveBeenCalledWith("b".repeat(64), client);
+      homeassistant.publishAbortUpdateMessage.mockClear();
     }
     handlers.close();
     expect(self.clearReady).toHaveBeenCalledTimes(1);
