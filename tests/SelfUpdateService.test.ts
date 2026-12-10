@@ -27,7 +27,7 @@ describe("SelfUpdateService", () => {
     old = {inspect: jest.fn().mockResolvedValue(info), stop: jest.fn(), rename: jest.fn(), start: jest.fn(), remove: jest.fn()};
     replacement = {id: "new", inspect: jest.fn().mockResolvedValue({Image: imageId, State: {Running: true}, RestartCount: 0}), start: jest.fn(), remove: jest.fn()};
     network = {connect: jest.fn(), disconnect: jest.fn()};
-    docker = {modem: {demuxStream: jest.fn()}, getContainer: jest.fn().mockReturnValue(old), getImage: jest.fn().mockReturnValue({inspect: jest.fn().mockResolvedValue({Id: imageId})}),
+    docker = {modem: {demuxStream: jest.fn()}, getContainer: jest.fn().mockReturnValue(old), getImage: jest.fn().mockReturnValue({inspect: jest.fn().mockResolvedValue({Id: imageId, Config: {}}), remove: jest.fn()}),
       createContainer: jest.fn().mockResolvedValue(replacement), getNetwork: jest.fn().mockReturnValue(network)};
     jest.spyOn(SelfUpdateService, "waitUntilRunning").mockResolvedValue();
   });
@@ -121,19 +121,21 @@ describe("SelfUpdateService", () => {
     const config = docker.createContainer.mock.calls[0][0];
     expect(config.Image).toBe(info.Image);
     expect(config.Cmd.slice(-2)).toEqual([id, imageId]);
-    expect(config.Env).toBeUndefined();
+    expect(config.Env).toEqual(["MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT=600"]);
     expect(config.HostConfig.Binds).toEqual(["/run/user/1000/docker.sock:/var/run/docker.sock"]);
     expect(config.HostConfig.NetworkMode).toBe("none");
-    expect(config.HostConfig.AutoRemove).toBe(true);
+    expect(config.HostConfig.AutoRemove).toBe(false);
+    expect(helper.wait).toHaveBeenCalledWith({condition: "next-exit"});
+    expect(helper.wait.mock.invocationCallOrder[0]).toBeLessThan(helper.start.mock.invocationCallOrder[0]);
     expect(config.Labels["mqdockerup.ignore_container"]).toBe("true");
   });
 
-  test("failed helper startup cleans up without stopping this instance", async () => {
+  test("failed helper startup retains diagnostics without stopping this instance", async () => {
     jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
-    const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), start: jest.fn().mockRejectedValue(new Error("start failed")), remove: jest.fn()};
+    const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), wait: jest.fn().mockResolvedValue({StatusCode: 1}), start: jest.fn().mockRejectedValue(new Error("start failed")), remove: jest.fn()};
     docker.createContainer.mockResolvedValue(helper);
     await expect(SelfUpdateService.start(docker, info)).rejects.toThrow("start failed");
-    expect(helper.remove).toHaveBeenCalledWith({force: true});
+    expect(helper.remove).not.toHaveBeenCalled();
     expect(old.stop).not.toHaveBeenCalled();
   });
 
@@ -184,8 +186,64 @@ describe("SelfUpdateService", () => {
     replacement.exec = jest.fn().mockResolvedValue({start: jest.fn(), inspect: jest.fn().mockResolvedValue({Running: false, ExitCode: state === "no-ack" ? 1 : 0})});
     const operation = SelfUpdateService.waitUntilRunning(replacement);
     const assertion = state === "healthy" ? expect(operation).resolves.toBeUndefined() : expect(operation).rejects.toThrow();
-    await jest.advanceTimersByTimeAsync(121000);
+    await jest.advanceTimersByTimeAsync(601000);
     await assertion;
     if (state === "healthy") expect(replacement.exec.mock.calls[0][0].Cmd.slice(-1)).toEqual(["/app/data/.mqdockerup-ready"]);
+  });
+
+  test("inherits changed image defaults while preserving user overrides", () => {
+    info.Config = {...info.Config, Cmd: ["old"], Entrypoint: ["old-entry"], WorkingDir: "/app", User: "custom",
+      Env: ["INHERITED=old", "OVERRIDE=custom", "PASSWORD=secret", "REMOVED=old"],
+      Labels: {version: "old", custom: "yes"}};
+    const previous: any = {Config: {Cmd: ["old"], Entrypoint: ["old-entry"], WorkingDir: "/app", User: "root",
+      Env: ["INHERITED=old", "OVERRIDE=old", "REMOVED=old"], Labels: {version: "old"}}};
+    const next: any = {Config: {Cmd: ["new"], Entrypoint: ["new-entry"], WorkingDir: "/new-app", User: "new-user",
+      Env: ["INHERITED=new", "OVERRIDE=new", "ADDED=new"], Labels: {version: "new", added: "new"}}};
+    const config = SelfUpdateService.buildConfig(info, previous, next);
+    expect(config.Cmd).toEqual(["new"]);
+    expect(config.Entrypoint).toEqual(["new-entry"]);
+    expect(config.WorkingDir).toBe("/new-app");
+    expect(config.User).toBe("custom");
+    expect(config.Env).toEqual(["INHERITED=new", "OVERRIDE=custom", "ADDED=new", "PASSWORD=secret", `MQDOCKERUP_PREDECESSOR_ID=${id}`]);
+    expect(config.Labels).toEqual({version: "new", added: "new", custom: "yes"});
+    info.Config.Cmd = ["custom"];
+    expect(SelfUpdateService.buildConfig(info, previous, next).Cmd).toEqual(["custom"]);
+  });
+
+  test.each([0, 1, 137])("reconciles helper exit %s without losing failure logs", async status => {
+    jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const helper = {wait: jest.fn().mockResolvedValue({StatusCode: status}), inspect: jest.fn().mockResolvedValue({Image: "old-image"}), remove: jest.fn()};
+    docker.listContainers = jest.fn().mockResolvedValue([{Id: "helper", Labels: {"mqdockerup.self_update": id}}, {Id: "unrelated", Labels: {"mqdockerup.self_update": "other"}}]);
+    docker.getContainer.mockImplementation((value: string) => value === "helper" ? helper : old);
+    const abort = jest.fn();
+    await SelfUpdateService.finishHandoff(docker, abort);
+    expect(helper.remove).toHaveBeenCalledTimes(status === 0 ? 1 : 0);
+    expect(abort).toHaveBeenCalledTimes(status === 0 ? 0 : 1);
+    expect(docker.getContainer).not.toHaveBeenCalledWith("unrelated");
+  });
+
+  test.each([409, 500])("image cleanup %s never rolls back a healthy replacement", async statusCode => {
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    docker.getImage().remove.mockRejectedValue({statusCode});
+    await expect(SelfUpdateService.replace(docker, id, imageId)).resolves.toBeUndefined();
+    expect(old.start).not.toHaveBeenCalled();
+  });
+
+  test("readiness has a ten-minute default and validates overrides before handoff", () => {
+    const original = process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT;
+    try {
+      delete process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT;
+      expect(SelfUpdateService.getReadyTimeout()).toBe(600000);
+      process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT = "900";
+      expect(SelfUpdateService.getReadyTimeout()).toBe(900000);
+      for (const value of ["0", "NaN", "3601", "-1"]) {
+        process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT = value;
+        expect(() => SelfUpdateService.getReadyTimeout()).toThrow("between 1 and 3600");
+      }
+    } finally {
+      if (original === undefined) delete process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT;
+      else process.env.MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT = original;
+    }
   });
 });

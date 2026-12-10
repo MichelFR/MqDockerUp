@@ -6,7 +6,7 @@ import {mkdirSync, writeFileSync} from "fs";
 const describeDocker = process.env.MQDOCKERUP_SELF_UPDATE_DOCKER_TEST === "1" ? describe : describe.skip;
 describeDocker("self-update with a real Docker daemon", () => {
   const docker = new Docker({timeout: 45000});
-  const prefix = "codex-mqdockerup-self-update-test";
+  const prefix = "mqdockerup-test-self-update";
   const base = process.env.MQDOCKERUP_SELF_UPDATE_TEST_IMAGE;
   const oldTag = `${prefix}:old`;
   const newTag = `${prefix}:new`;
@@ -29,6 +29,8 @@ describeDocker("self-update with a real Docker daemon", () => {
       const id = Service.getContainerId();
       if (!id) throw new Error('Could not identify self');
       console.info('SELF_ID:' + id);
+      Service.finishHandoff(docker, async () => { console.info('SELF_UPDATE_ABORTED'); }, process.env.MQDOCKERUP_PREDECESSOR_ID)
+        .catch((error: any) => console.error('HELPER_RECONCILE_FAILED', error));
       if (process.env.MQDOCKERUP_PREDECESSOR_ID) {
         if (process.env.FAIL_REPLACEMENT === 'true') process.exit(23);
         if (fs.readFileSync('/state/sentinel', 'utf8') !== 'persistent') throw new Error('Lost anonymous volume');
@@ -64,7 +66,7 @@ describeDocker("self-update with a real Docker daemon", () => {
     ownsResources = true;
     for (const [tag, marker] of [[oldTag, "old"], [newTag, "new"]]) {
       execFileSync("docker", ["build", "-t", tag, "-"], {
-        input: `FROM ${base}\nLABEL ${label}=${marker}\n`, stdio: ["pipe", "pipe", "pipe"],
+        input: `FROM ${base}\nLABEL ${label}=${marker}\nLABEL image-default=${marker}\nENV IMAGE_DEFAULT=${marker}\nENTRYPOINT ["node"]\nCMD ${JSON.stringify(["/app/node_modules/ts-node/dist/bin.js", "-P", "/app/tsconfig.json", "-e", `console.info('IMAGE_DEFAULT:${marker}');${command}`])}\n`, stdio: ["pipe", "pipe", "pipe"],
       });
     }
     primary = await docker.createNetwork({Name: `${prefix}-primary`});
@@ -82,8 +84,7 @@ describeDocker("self-update with a real Docker daemon", () => {
     for (const mount of (await donor.inspect()).Mounts) if (mount.Type === "volume" && mount.Name) volumes.add(mount.Name);
     const old = await docker.createContainer({
       name: prefix, Image: oldTag, Hostname: "custom-updater-hostname", WorkingDir: "/tmp",
-      Entrypoint: ["node"], Cmd: ["/app/node_modules/ts-node/dist/bin.js", "-P", "/app/tsconfig.json", "-e", command],
-      Env: [`FAIL_REPLACEMENT=${fail}`, `SKIP_READY=${skipReady}`], Volumes: {"/state": {}, "/app/data": {}},
+      Env: [`FAIL_REPLACEMENT=${fail}`, `SKIP_READY=${skipReady}`, "MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT=30"], Volumes: {"/state": {}, "/app/data": {}},
       Labels: {[label]: "true", "mqdockerup.ignore_container": "true", "mqdockerup.ignore_updates": "true"},
       ExposedPorts: {"12345/tcp": {}},
       HostConfig: {Binds: ["/var/run/docker.sock:/var/run/docker.sock", "/destination-only"], NetworkMode: `${prefix}-primary`, RestartPolicy: {Name: "no"},
@@ -101,7 +102,12 @@ describeDocker("self-update with a real Docker daemon", () => {
     }
     await secondary.connect({Container: old.id, EndpointConfig: {Aliases: ["secondary-alias"]}});
     await old.start();
-    await until(async () => (await old.logs({stdout: true, stderr: true})).toString().includes(`SELF_ID:${old.id}`));
+    await until(async () => {
+      const state = await old.inspect();
+      const logs = (await old.logs({stdout: true, stderr: true})).toString();
+      if (!state.State.Running) throw new Error(logs);
+      return logs.includes(`SELF_ID:${old.id}`);
+    });
     const newImage = await docker.getImage(newTag).inspect();
     await docker.getImage(newTag).tag({repo: prefix, tag: "old"});
     return {old, info: await old.inspect(), newImage};
@@ -115,6 +121,13 @@ describeDocker("self-update with a real Docker daemon", () => {
 
   async function cleanupContainers() {
     if (!ownsResources) return;
+    // Stop helpers first so a failing test cannot race cleanup by recreating
+    // a target after the cleanup snapshot was taken.
+    for (const container of await docker.listContainers({all: true})) {
+      if (targetIds.has(container.Labels["mqdockerup.self_update"])) {
+        await docker.getContainer(container.Id).remove({force: true}).catch(error => { if (error.statusCode !== 404) throw error; });
+      }
+    }
     const owned = (await docker.listContainers({all: true})).filter(container => container.Labels[label] ||
       targetIds.has(container.Labels["mqdockerup.self_update"]));
     for (const container of owned) {
@@ -149,16 +162,22 @@ describeDocker("self-update with a real Docker daemon", () => {
     await until(async () => {
       try {
         replacement = await docker.getContainer(prefix).inspect();
-        if (!replacement.State.Running && replacement.State.ExitCode !== 0) throw new Error((await old.logs({stdout: true, stderr: true})).toString());
-        if (replacement.Id === old.id || !replacement.State.Running) return false;
+      } catch (error: any) { if (error.statusCode === 404) return false; throw error; }
+      if (!replacement.State.Running && replacement.State.ExitCode !== 0) throw new Error((await old.logs({stdout: true, stderr: true})).toString());
+      if (replacement.Id === old.id || !replacement.State.Running) return false;
+      try {
         await old.inspect();
         return false;
-      } catch (error: any) { if (error.statusCode === 404) return replacement?.State.Running === true; throw error; }
+      } catch (error: any) { if (error.statusCode === 404) return true; throw error; }
     });
     expect(replacement.Image).toBe(newImage.Id);
     expect(replacement.Config.Image).toBe(oldTag);
     expect(replacement.Config.Hostname).toBe("custom-updater-hostname");
     expect(replacement.Config.Env).toContain(`MQDOCKERUP_PREDECESSOR_ID=${old.id}`);
+    expect(replacement.Config.Env).toContain("IMAGE_DEFAULT=new");
+    expect(replacement.Config.Labels["image-default"]).toBe("new");
+    expect(replacement.Config.Cmd).toEqual(newImage.Config.Cmd);
+    expect((await docker.getContainer(replacement.Id).logs({stdout: true, stderr: true})).toString()).toContain("IMAGE_DEFAULT:new");
     expect(replacement.Mounts.find((mount: any) => mount.Destination === "/state").Name).toBe(info.Mounts.find(mount => mount.Destination === "/state")!.Name);
     for (const path of ["/inherited", "/extra", "/app/data", "/destination-only"]) {
       expect(replacement.Mounts.find((mount: any) => mount.Destination === path).Source).toBe(info.Mounts.find(mount => mount.Destination === path)!.Source);
@@ -182,7 +201,10 @@ describeDocker("self-update with a real Docker daemon", () => {
     expect(restored.Id).toBe(old.id);
     expect(restored.NetworkSettings.Networks[`${prefix}-primary`].IPAddress).toBe(staticAddress);
     expect(restored.NetworkSettings.Networks[`${prefix}-secondary`].Aliases).toContain("secondary-alias");
-    await until(async () => !(await docker.listContainers({all: true})).some(container => container.Labels["mqdockerup.self_update"] === old.id));
+    await until(async () => (await old.logs({stdout: true, stderr: true})).toString().includes("SELF_UPDATE_ABORTED"));
+    const helper = (await docker.listContainers({all: true})).find(container => container.Labels["mqdockerup.self_update"] === old.id)!;
+    expect(helper.State).toBe("exited");
+    expect((await docker.getContainer(helper.Id).logs({stdout: true, stderr: true})).toString()).toContain("self-update failed");
     evidence.push({case: "rollback", restored: restored.Id, running: restored.State.Running, staticAddress});
   }, 90000);
 
@@ -197,7 +219,7 @@ describeDocker("self-update with a real Docker daemon", () => {
     const restored = await docker.getContainer(prefix).inspect();
     expect(restored.Id).toBe(old.id);
     expect(restored.NetworkSettings.Networks[`${prefix}-primary`].IPAddress).toBe(staticAddress);
-    await until(async () => !(await docker.listContainers({all: true})).some(container => container.Labels["mqdockerup.self_update"] === old.id));
+    await until(async () => (await old.logs({stdout: true, stderr: true})).toString().includes("SELF_UPDATE_ABORTED"));
     evidence.push({case: "startup-timeout-rollback", restored: restored.Id, running: restored.State.Running});
   }, 180000);
 });

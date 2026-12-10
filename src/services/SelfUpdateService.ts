@@ -1,12 +1,15 @@
 import Docker, {ContainerInspectInfo} from "dockerode";
 import {readFileSync, writeFileSync, unlinkSync} from "fs";
 import {PassThrough} from "stream";
+import {isDeepStrictEqual} from "util";
 
 /** Replaces this instance from a short-lived process that survives its shutdown. */
 export default class SelfUpdateService {
   public static readonly predecessorVariable = "MQDOCKERUP_PREDECESSOR_ID";
   public static readonly helperLabel = "mqdockerup.self_update";
+  public static readonly timeoutVariable = "MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT";
   public static handoffContainerId: string | undefined;
+  public static predecessorContainerId: string | undefined;
   private static readonly socketPath = "/var/run/docker.sock";
   private static readonly readyPath = "/app/data/.mqdockerup-ready";
 
@@ -52,17 +55,19 @@ export default class SelfUpdateService {
   public static async start(docker: Docker, info: ContainerInspectInfo): Promise<void> {
     if (!this.canUpdate(info)) throw new Error("Self-update requires an identified container and a mounted Docker socket without AutoRemove");
     const image = await docker.getImage(info.Config.Image).inspect();
+    const timeout = this.getReadyTimeout();
     const socket = info.Mounts.find(mount => mount.Destination === this.socketPath)!;
     const helper = await docker.createContainer({
-      name: `mqdockerup-self-update-${info.Id}`,
+      name: `mqdockerup-self-update-${info.Id}-${Date.now()}`,
       Image: info.Image,
       WorkingDir: "/app",
       Entrypoint: ["node"],
       Cmd: ["node_modules/ts-node/dist/bin.js", "src/self-update.ts", info.Id, image.Id],
+      Env: [`${this.timeoutVariable}=${timeout / 1000}`],
       Labels: { [this.helperLabel]: info.Id, "mqdockerup.ignore_container": "true", "mqdockerup.ignore_updates": "true" },
       HostConfig: {
         Binds: [`${socket.Source}:${this.socketPath}`],
-        AutoRemove: true,
+        AutoRemove: false,
         NetworkMode: "none",
         RestartPolicy: { Name: "no" },
       },
@@ -73,19 +78,17 @@ export default class SelfUpdateService {
     let attached: (NodeJS.ReadWriteStream & {destroy?: () => void}) | undefined;
     this.handoffContainerId = info.Id;
     try {
-      try {
-        attached = await helper.attach({stream: true, stdout: true, stderr: true});
-        attached.on("error", () => {});
-        docker.modem.demuxStream(attached, output, output);
-        await helper.start();
-      } catch (error) {
-        await helper.remove({force: true});
-        throw error;
-      }
-      // Keep the caller's update lock until it is stopped. If preflight fails,
-      // the still-running caller can clear progress and report the failure.
-      const result = await helper.wait();
+      attached = await helper.attach({stream: true, stdout: true, stderr: true});
+      attached.on("error", () => {});
+      docker.modem.demuxStream(attached, output, output);
+      // next-exit waits for the upcoming run even while the helper is created.
+      // Failed helpers retain their Docker logs for diagnosis after rollback.
+      const completion = helper.wait({condition: "next-exit"});
+      completion.catch(() => {});
+      await helper.start();
+      const result = await completion;
       if (result.StatusCode !== 0) throw new Error(`Self-update helper failed before handoff: ${diagnostics.trim()}`);
+      await helper.remove();
     } finally {
       attached?.destroy?.();
       output.destroy();
@@ -93,7 +96,7 @@ export default class SelfUpdateService {
     }
   }
 
-  public static buildConfig(info: ContainerInspectInfo): Docker.ContainerCreateOptions {
+  public static buildConfig(info: ContainerInspectInfo, previous?: Docker.ImageInspectInfo, next?: Docker.ImageInspectInfo): Docker.ContainerCreateOptions {
     const hostConfig = { ...info.HostConfig, Binds: [...(info.HostConfig.Binds || [])], Mounts: info.HostConfig.Mounts?.map(mount => ({...mount})) };
     // Anonymous volumes have names in inspect.Mounts but not in HostConfig.
     // Reuse them rather than silently allocating empty data volumes.
@@ -108,12 +111,30 @@ export default class SelfUpdateService {
         hostConfig.Binds.some(bind => bind.split(":")[1] === mount.Destination);
       if (!configured) hostConfig.Binds.push(`${mount.Name}:${mount.Destination}:${mount.RW ? "rw" : "ro"}`);
     }
-    return {
+    const config: Docker.ContainerCreateOptions = {
       ...info.Config,
       name: info.Name.replace(/^\//, ""),
       HostConfig: hostConfig,
       Env: [...(info.Config.Env || []).filter(value => !value.startsWith(`${this.predecessorVariable}=`)), `${this.predecessorVariable}=${info.Id}`],
     };
+    if (previous && next) {
+      for (const key of ["Cmd", "Entrypoint", "WorkingDir", "User", "Healthcheck"] as const) {
+        if (isDeepStrictEqual(info.Config[key], previous.Config[key])) (config as any)[key] = next.Config[key];
+      }
+      const inherited = new Map((previous.Config.Env || []).map(value => [value.split("=", 1)[0], value]));
+      const environment = new Map((next.Config.Env || []).map(value => [value.split("=", 1)[0], value]));
+      for (const value of info.Config.Env || []) {
+        const key = value.split("=", 1)[0];
+        if (key !== this.predecessorVariable && inherited.get(key) !== value) environment.set(key, value);
+      }
+      environment.set(this.predecessorVariable, `${this.predecessorVariable}=${info.Id}`);
+      config.Env = [...environment.values()];
+      config.Labels = {...next.Config.Labels};
+      for (const [key, value] of Object.entries(info.Config.Labels || {})) {
+        if (previous.Config.Labels?.[key] !== value) config.Labels[key] = value;
+      }
+    }
+    return config;
   }
 
   public static async replace(docker: Docker, containerId: string, imageId: string): Promise<void> {
@@ -135,7 +156,8 @@ export default class SelfUpdateService {
         }
       }
     }
-    const config = this.buildConfig(info);
+    const previous = await docker.getImage(info.Image).inspect();
+    const config = this.buildConfig(info, previous, image);
     const name = config.name!;
     const endpoints: Record<string, any> = {};
     for (const [network, endpoint] of Object.entries(info.NetworkSettings.Networks || {})) {
@@ -188,10 +210,50 @@ export default class SelfUpdateService {
     }
     // Cleanup failures must not remove a working replacement or roll it back.
     await old.remove();
+    if (info.Image !== imageId) {
+      try { await docker.getImage(info.Image).remove(); }
+      catch (error: any) {
+        if (error.statusCode !== 409) console.warn("Could not remove previous self-update image:", error);
+      }
+    }
+  }
+
+  public static getReadyTimeout(): number {
+    const seconds = Number(process.env[this.timeoutVariable] ?? 600);
+    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) throw new Error(`${this.timeoutVariable} must be between 1 and 3600 seconds`);
+    return seconds * 1000;
+  }
+
+  /** Observe retained helpers from either the replacement or a restored predecessor. */
+  public static async finishHandoff(docker: Docker, reportFailure: () => Promise<void>, predecessorId?: string): Promise<void> {
+    const selfId = this.getContainerId();
+    if (!selfId) return;
+    const helpers = await docker.listContainers({all: true, filters: {label: [this.helperLabel]}});
+    for (const info of helpers) {
+      const predecessor = info.Labels[this.helperLabel];
+      if (predecessor !== selfId && predecessor !== predecessorId) continue;
+      if (info.State === "created") continue;
+      const helper = docker.getContainer(info.Id);
+      const result = await helper.wait();
+      if (result.StatusCode === 0) {
+        const helperInfo = await helper.inspect();
+        await helper.remove();
+        const self = await docker.getContainer(selfId).inspect();
+        if (helperInfo.Image !== self.Image) {
+          try { await docker.getImage(helperInfo.Image).remove(); }
+          catch (error: any) {
+            if (error.statusCode !== 409) console.warn("Could not remove previous self-update image:", error);
+          }
+        }
+      } else {
+        console.error(`Self-update failed; retained helper ${info.Id} (exit ${result.StatusCode}). Inspect its Docker logs for details.`);
+        await reportFailure();
+      }
+    }
   }
 
   public static async waitUntilRunning(container: Docker.Container): Promise<void> {
-    const deadline = Date.now() + 120000;
+    const deadline = Date.now() + this.getReadyTimeout();
     const stableAfter = Date.now() + 10000;
     while (Date.now() < deadline) {
       const info = await container.inspect();

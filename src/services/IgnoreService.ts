@@ -20,7 +20,7 @@ export default class IgnoreService {
    */
   public static ignoreContainer(container: ContainerInfo) {
     if (container.Labels?.[SelfUpdateService.helperLabel] ||
-      container.Id === process.env[SelfUpdateService.predecessorVariable] && !!container.Id) {
+      container.Id === (SelfUpdateService.predecessorContainerId || process.env[SelfUpdateService.predecessorVariable]) && !!container.Id) {
       return true;
     }
     // Ignore every container.
