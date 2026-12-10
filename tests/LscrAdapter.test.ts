@@ -1,8 +1,10 @@
 const mockGet = jest.fn();
 
+// Lazy wrappers: @swc/jest hoists imports above `mockGet`, so the factory
+// must not read it while the mocked module is first loaded.
 jest.mock("axios", () => ({
-  create: jest.fn(() => ({ get: mockGet })),
-  get: mockGet,
+  create: jest.fn(() => ({ get: (...args: unknown[]) => mockGet(...args) })),
+  get: (...args: unknown[]) => mockGet(...args),
 }));
 
 import { LscrAdapter } from "../src/registry-factory/LscrAdapter";

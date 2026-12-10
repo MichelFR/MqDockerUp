@@ -2,6 +2,7 @@ import Docker, {ContainerInspectInfo} from "dockerode";
 import {readFileSync, writeFileSync, unlinkSync} from "fs";
 import {PassThrough} from "stream";
 import {isDeepStrictEqual} from "util";
+import path from "path";
 
 /** Replaces this instance from a short-lived process that survives its shutdown. */
 export default class SelfUpdateService {
@@ -57,6 +58,19 @@ export default class SelfUpdateService {
    * Hands this instance over to a helper container that replaces it.
    * @param timeoutSeconds Readiness deadline for the replacement (`main.selfUpdateTimeout`)
    */
+  /**
+   * The helper runs this instance's own image, so it starts the helper script
+   * from the same layout this code runs from: compiled `dist/self-update.js`,
+   * or `src/self-update.ts` through ts-node when running from source.
+   */
+  public static helperCommand(moduleFile: string = __filename): string[] {
+    const servicesDir = path.dirname(moduleFile);
+    const extension = path.extname(moduleFile);
+    const root = path.resolve(servicesDir, "..", "..");
+    const script = path.relative(root, path.join(servicesDir, "..", `self-update${extension}`)).split(path.sep).join("/");
+    return extension === ".ts" ? ["node_modules/ts-node/dist/bin.js", script] : [script];
+  }
+
   public static async start(docker: Docker, info: ContainerInspectInfo, timeoutSeconds?: unknown): Promise<void> {
     if (!this.canUpdate(info)) throw new Error("Self-update requires an identified container and a mounted Docker socket without AutoRemove");
     // Validate before pulling metadata or creating anything that needs cleanup.
@@ -68,7 +82,7 @@ export default class SelfUpdateService {
       Image: info.Image,
       WorkingDir: "/app",
       Entrypoint: ["node"],
-      Cmd: ["node_modules/ts-node/dist/bin.js", "src/self-update.ts", info.Id, image.Id],
+      Cmd: [...this.helperCommand(), info.Id, image.Id],
       Env: [`${this.timeoutVariable}=${timeout / 1000}`],
       Labels: { [this.helperLabel]: info.Id, "mqdockerup.ignore_container": "true", "mqdockerup.ignore_updates": "true" },
       HostConfig: {
