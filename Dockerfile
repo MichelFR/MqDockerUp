@@ -1,6 +1,7 @@
 # Build stage: compiles TypeScript to dist/ with the dev dependencies, which
-# never reach the final image.
-FROM node:26-alpine AS build
+# never reach the final image. The output is plain JavaScript, so this stage
+# runs on the build machine's platform instead of under emulation (BuildKit).
+FROM --platform=$BUILDPLATFORM node:26-alpine AS build
 
 WORKDIR /app
 
@@ -20,7 +21,8 @@ FROM node:26-alpine AS deps
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+# Only node_modules is copied out of this stage, so the npm cache never reaches the final image.
+RUN npm ci --omit=dev
 
 # Runtime image
 FROM node:26-alpine

@@ -228,6 +228,8 @@ describe("SelfUpdateService", () => {
   describe("update from an image started by npm to one started by node under tini", () => {
     // Images up to v2.3.0 inherited node:alpine's ENTRYPOINT and ran CMD ["npm", "run", "start"];
     // newer images run node directly under tini.
+    // In a real update the helper runs from the running (old) image, so v2.3.0's buildConfig makes this
+    // switch; its Cmd/Entrypoint/WorkingDir/User/Healthcheck comparison is the same as this one.
     const npmImage = (entrypoint: string[] | null): any => ({Config: {Entrypoint: entrypoint, Cmd: ["npm", "run", "start"], WorkingDir: "/app", Env: ["NODE_VERSION=26.0.0"], Labels: {}}});
     const tiniImage: any = {Config: {Entrypoint: ["/sbin/tini", "--"], Cmd: ["node", "--enable-source-maps", "dist/index.js"], WorkingDir: "/app", Env: ["NODE_VERSION=26.13.0"], Labels: {}}};
 
