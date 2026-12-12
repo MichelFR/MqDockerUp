@@ -84,6 +84,25 @@ describe("httpGet", () => {
     expect(without.init.signal).toBeUndefined();
   });
 
+  test("puts the cause of a network failure into the message and keeps it as cause", async () => {
+    const cause = Object.assign(new AggregateError([new Error("connect ECONNREFUSED ::1:5000"), new Error("connect ECONNREFUSED 127.0.0.1:5000")], ""), { code: "ECONNREFUSED" });
+    fetchMock.mockRejectedValueOnce(new TypeError("fetch failed", { cause }));
+
+    const error = await httpGet("http://localhost:5000/").catch((e) => e);
+
+    expect(String(error)).toBe("TypeError: fetch failed: connect ECONNREFUSED ::1:5000, connect ECONNREFUSED 127.0.0.1:5000");
+    expect(error.cause).toBe(cause);
+    expect(error.code).toBe("ECONNREFUSED");
+  });
+
+  test("passes timeouts, aborts and errors without a cause through unchanged", async () => {
+    const errors = [new DOMException("The operation was aborted due to timeout", "TimeoutError"), new DOMException("This operation was aborted", "AbortError"), new TypeError("fetch failed")];
+    for (const error of errors) {
+      fetchMock.mockRejectedValueOnce(error);
+      await expect(httpGet("https://example.test/")).rejects.toBe(error);
+    }
+  });
+
   test("follows redirects by default and can return them unfollowed", async () => {
     fetchMock.mockImplementation(async () => jsonResponse({}));
 
@@ -122,7 +141,7 @@ describe("HttpClient", () => {
   });
 });
 
-describe("redirects with the real fetch", () => {
+describe("with the real fetch", () => {
   // Two local servers on different ports are different origins, like
   // ghcr.io redirecting blob downloads to its CDN.
   const servers: http.Server[] = [];
@@ -138,7 +157,10 @@ describe("redirects with the real fetch", () => {
 
   beforeEach(() => { jest.spyOn(globalThis, "fetch").mockImplementation(realFetch); cdnHeaders = undefined; });
   afterEach(() => jest.restoreAllMocks());
-  afterAll(() => Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve)))));
+  afterAll(() => Promise.all(servers.map((server) => new Promise((resolve) => {
+    server.closeAllConnections();
+    server.close(resolve);
+  }))));
 
   test("drops Authorization on a cross-origin redirect", async () => {
     const cdn = await listen((req, res) => { cdnHeaders = req.headers; res.end('{"config":{}}'); });
@@ -161,5 +183,52 @@ describe("redirects with the real fetch", () => {
     await new HttpClient({ headers: { Authorization: "Bearer secret" }, timeout: 5000 }).get(`${registry}/start`);
 
     expect(redirectedHeaders?.authorization).toBe("Bearer secret");
+  });
+
+  test("returns a redirect unfollowed with redirect: 'manual'", async () => {
+    const registry = await listen((_req, res) => { res.writeHead(307, { location: "https://cdn.example/blob" }).end(); });
+
+    const response = await httpGet(`${registry}/v2/x/manifests/latest`, { redirect: "manual", validateStatus: () => true, timeout: 5000 });
+
+    expect(response.status).toBe(307);
+    expect(response.headers.location).toBe("https://cdn.example/blob");
+  });
+
+  test("times out a server that is slow to answer", async () => {
+    const slow = await listen((_req, res) => { setTimeout(() => res.end("{}"), 500).unref(); });
+
+    const error = await httpGet(slow, { timeout: 50 }).catch((e) => e);
+
+    expect(error.name).toBe("TimeoutError");
+  });
+
+  test("times out a body that is slow to arrive", async () => {
+    const slow = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" }).write("{");
+      setTimeout(() => res.end("}"), 500).unref();
+    });
+
+    const error = await new HttpClient({ timeout: 50 }).get(slow).catch((e) => e);
+
+    expect(error.name).toBe("TimeoutError");
+  });
+
+  test("names the cause of a refused connection", async () => {
+    const closed = await listen(() => {});
+    const port = new URL(closed).port;
+    await new Promise((resolve) => servers.pop()!.close(resolve));
+
+    const error = await httpGet(closed, { timeout: 5000 }).catch((e) => e);
+
+    expect(String(error)).toBe(`TypeError: fetch failed: connect ECONNREFUSED 127.0.0.1:${port}`);
+    expect(error.code).toBe("ECONNREFUSED");
+    expect(error.cause.code).toBe("ECONNREFUSED");
+  });
+
+  test("names the cause when fetch refuses a port on the Fetch spec's block list", async () => {
+    // axios allowed these; a private registry on such a port loses layer sizes.
+    const error = await httpGet("http://127.0.0.1:6000/", { timeout: 5000 }).catch((e) => e);
+
+    expect(String(error)).toBe("TypeError: fetch failed: bad port");
   });
 });

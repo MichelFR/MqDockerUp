@@ -53,6 +53,30 @@ const parseBody = (text: string): any => {
   }
 };
 
+/**
+ * fetch rejects network failures with a bare "TypeError: fetch failed" and
+ * keeps the reason (ENOTFOUND, ECONNREFUSED, "bad port", ...) in error.cause.
+ * Callers log `${error}` or error.message, so put the reason in the message,
+ * as axios did. Aborts and timeouts are passed through unchanged.
+ */
+// Structural check: errors from fetch can come from another realm (e.g. under jest), so instanceof is unreliable.
+const isError = (value: unknown): value is Error & { code?: unknown; errors?: unknown } =>
+  typeof value === "object" && value !== null && typeof (value as Error).message === "string" && typeof (value as Error).name === "string";
+
+const describeNetworkError = (error: unknown): unknown => {
+  if (!isError(error) || error.name === "AbortError" || error.name === "TimeoutError") return error;
+  const cause = error.cause;
+  if (!isError(cause)) return error;
+  const code = typeof cause.code === "string" ? cause.code : undefined;
+  // Connecting to a name with several addresses fails with an AggregateError without a message.
+  const inner = Array.isArray(cause.errors) ? cause.errors.filter(isError).map((e) => e.message).filter(Boolean).join(", ") : "";
+  let reason = cause.message || inner || code || cause.name;
+  if (code && !reason.includes(code)) reason = `${code} ${reason}`;
+  const wrapped = new TypeError(`${error.message}: ${reason}`, { cause });
+  if (code) Object.assign(wrapped, { code });
+  return wrapped;
+};
+
 export async function httpGet<T = any>(url: string, options: HttpRequestOptions = {}): Promise<HttpResponse<T>> {
   const target = new URL(url);
   for (const [key, value] of Object.entries(options.params ?? {})) {
@@ -62,17 +86,24 @@ export async function httpGet<T = any>(url: string, options: HttpRequestOptions 
   const headers = new Headers(options.headers);
   if (!headers.has("accept")) headers.set("accept", DEFAULT_ACCEPT);
 
-  const response = await fetch(target.href, {
-    headers,
-    redirect: options.redirect ?? "follow",
-    signal: options.timeout ? AbortSignal.timeout(options.timeout) : undefined,
-  });
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(target.href, {
+      headers,
+      redirect: options.redirect ?? "follow",
+      signal: options.timeout ? AbortSignal.timeout(options.timeout) : undefined,
+    });
+    text = await response.text();
+  } catch (error) {
+    throw describeNetworkError(error);
+  }
 
   const result: HttpResponse<T> = {
     status: response.status,
     statusText: response.statusText,
     headers: Object.fromEntries(response.headers),
-    data: parseBody(await response.text()),
+    data: parseBody(text),
   };
 
   if (!(options.validateStatus ?? isSuccess)(result.status)) {

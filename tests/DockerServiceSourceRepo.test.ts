@@ -67,7 +67,7 @@ describe("DockerService.getSourceRepo", () => {
     const errorSpy = jest.spyOn(logger, "error").mockImplementation(() => logger);
 
     await expect(DockerService.getSourceRepo("acme/app", "latest")).resolves.toBeNull();
-    expect(errorSpy).toHaveBeenCalledWith("Error accessing Docker Hub API:", expect.any(TypeError));
+    expect(errorSpy).toHaveBeenCalledWith("Error accessing Docker Hub API:", expect.objectContaining({ name: "TypeError", message: "fetch failed: ECONNRESET" }));
   });
 
   test("treats other HTTP errors as Docker Hub API errors", async () => {

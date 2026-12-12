@@ -23,7 +23,7 @@ Requires Node.js 26 or newer (SQLite and HTTP use Node's built-in `node:sqlite` 
 3. Build the project with `npm run build`.
 4. Run the project with `npm run start` (runs `node --enable-source-maps dist/index.js`, so stack traces point at the TypeScript sources).
 
-Registry requests use Node's built-in `fetch`, which ignores `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` unless `NODE_USE_ENV_PROXY=1` is set as well (also in Docker: add it next to your proxy variables). The Docker socket connection is never proxied.
+Registry requests use Node's built-in `fetch`, which ignores `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` unless `NODE_USE_ENV_PROXY=1` is set as well (also in Docker: add it next to your proxy variables). The Docker socket connection is never proxied. `fetch` also refuses the ports on the Fetch standard's block list (for example 6000 or 10080), so pull progress for an image from a private registry on such a port has no layer sizes and is shown as indeterminate.
 
 For development, `npm run typecheck` type-checks the sources and tests and `npx jest` runs the tests.
 
