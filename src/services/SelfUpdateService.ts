@@ -1,13 +1,15 @@
 import Docker, {ContainerInspectInfo} from "dockerode";
 import {readFileSync, writeFileSync, unlinkSync} from "fs";
 import {PassThrough} from "stream";
-import {isDeepStrictEqual} from "util";
 import path from "path";
+import {mergeImageDefaults, preserveAnonymousVolumes, resolveVolumeNames} from "../utils/containerConfig";
 import {alignPrimaryMacAddress, copyEndpointConfig, dropUnsupportedMacAddresses} from "../utils/networkEndpoints";
 
 /** Replaces this instance from a short-lived process that survives its shutdown. */
 export default class SelfUpdateService {
   public static readonly predecessorVariable = "MQDOCKERUP_PREDECESSOR_ID";
+  /** Env var carrying the previous image's Config to the helper (base64 JSON). */
+  public static readonly previousImageVariable = "MQDOCKERUP_PREVIOUS_IMAGE";
   public static readonly helperLabel = "mqdockerup.self_update";
   public static readonly timeoutVariable = "MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT";
   public static readonly defaultReadyTimeout = 600;
@@ -60,9 +62,10 @@ export default class SelfUpdateService {
    * @param timeoutSeconds Readiness deadline for the replacement (`main.selfUpdateTimeout`)
    */
   /**
-   * The helper runs this instance's own image, so it starts the helper script
-   * from the same layout this code runs from: compiled `dist/self-update.js`,
-   * or `src/self-update.ts` through ts-node when running from source.
+   * The helper runs this instance's own image (or, when the containerd image
+   * store no longer finds it after the pull, the new image), so it starts the
+   * helper script from the layout this code runs from: compiled
+   * `dist/self-update.js`, or `src/self-update.ts` through ts-node from source.
    */
   public static helperCommand(moduleFile: string = __filename): string[] {
     const servicesDir = path.dirname(moduleFile);
@@ -72,19 +75,35 @@ export default class SelfUpdateService {
     return extension === ".ts" ? ["node_modules/ts-node/dist/bin.js", script] : [script];
   }
 
-  public static async start(docker: Docker, info: ContainerInspectInfo, timeoutSeconds?: unknown): Promise<void> {
+  public static async start(docker: Docker, info: ContainerInspectInfo, timeoutSeconds?: unknown, previousImage?: Docker.ImageInspectInfo): Promise<void> {
     if (!this.canUpdate(info)) throw new Error("Self-update requires an identified container and a mounted Docker socket without AutoRemove");
     // Validate before pulling metadata or creating anything that needs cleanup.
     const timeout = this.parseReadyTimeout(timeoutSeconds ?? process.env[this.timeoutVariable]);
     const image = await docker.getImage(info.Config.Image).inspect();
     const socket = info.Mounts.find(mount => mount.Destination === this.socketPath)!;
+    // With Docker's containerd image store the running image can no longer be
+    // found by ID once the pull moved its tag; the helper then runs the new one.
+    // Contract between versions: the new image must run this helper command
+    // (dist/self-update.js <containerId> <imageId>, see helperCommand) and read
+    // the env vars below. CI checks dist/self-update.js exists in the image.
+    const helperImage = await docker.getImage(info.Image).inspect().then(
+      () => info.Image,
+      (error: any) => error?.statusCode === 404 ? image.Id : Promise.reject(error),
+    );
+    if (helperImage !== info.Image && !previousImage?.Config) {
+      console.warn("The previous image is gone and its defaults are unknown; the replacement keeps the container's command and settings");
+    }
+    const env = [`${this.timeoutVariable}=${timeout / 1000}`];
+    // The helper needs the old image's defaults to tell them from the user's
+    // settings; hand them over in case it cannot inspect that image either.
+    if (previousImage?.Config) env.push(`${this.previousImageVariable}=${Buffer.from(JSON.stringify({Config: previousImage.Config})).toString("base64")}`);
     const helper = await docker.createContainer({
       name: `mqdockerup-self-update-${info.Id}-${Date.now()}`,
-      Image: info.Image,
+      Image: helperImage,
       WorkingDir: "/app",
       Entrypoint: ["node"],
       Cmd: [...this.helperCommand(), info.Id, image.Id],
-      Env: [`${this.timeoutVariable}=${timeout / 1000}`],
+      Env: env,
       Labels: { [this.helperLabel]: info.Id, "mqdockerup.ignore_container": "true", "mqdockerup.ignore_updates": "true" },
       HostConfig: {
         Binds: [`${socket.Source}:${this.socketPath}`],
@@ -117,44 +136,25 @@ export default class SelfUpdateService {
     }
   }
 
+  /** The previous image's Config handed over by start(), if any. */
+  private static handedOverPreviousImage(): Docker.ImageInspectInfo | undefined {
+    const value = process.env[this.previousImageVariable];
+    if (!value) return undefined;
+    try {
+      const parsed = JSON.parse(Buffer.from(value, "base64").toString("utf8"));
+      return parsed?.Config ? parsed as Docker.ImageInspectInfo : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   public static buildConfig(info: ContainerInspectInfo, previous?: Docker.ImageInspectInfo, next?: Docker.ImageInspectInfo): Docker.ContainerCreateOptions {
-    const hostConfig = { ...info.HostConfig, Binds: [...(info.HostConfig.Binds || [])], Mounts: info.HostConfig.Mounts?.map(mount => ({...mount})) };
-    // Anonymous volumes have names in inspect.Mounts but not in HostConfig.
-    // Reuse them rather than silently allocating empty data volumes.
-    for (const mount of info.Mounts || []) {
-      if (mount.Type !== "volume") continue;
-      if (!mount.Name) throw new Error(`Cannot preserve unnamed volume at ${mount.Destination}`);
-      const anonymousBind = hostConfig.Binds.indexOf(mount.Destination);
-      if (anonymousBind !== -1) hostConfig.Binds[anonymousBind] = `${mount.Name}:${mount.Destination}:${mount.RW ? "rw" : "ro"}`;
-      const explicit = hostConfig.Mounts?.find(item => item.Target === mount.Destination);
-      if (explicit?.Type === "volume" && !explicit.Source) explicit.Source = mount.Name;
-      const configured = !!explicit ||
-        hostConfig.Binds.some(bind => bind.split(":")[1] === mount.Destination);
-      if (!configured) hostConfig.Binds.push(`${mount.Name}:${mount.Destination}:${mount.RW ? "rw" : "ro"}`);
-    }
     const config: Docker.ContainerCreateOptions = {
-      ...info.Config,
+      ...mergeImageDefaults(info, previous, next),
       name: info.Name.replace(/^\//, ""),
-      HostConfig: hostConfig,
-      Env: [...(info.Config.Env || []).filter(value => !value.startsWith(`${this.predecessorVariable}=`)), `${this.predecessorVariable}=${info.Id}`],
+      HostConfig: preserveAnonymousVolumes(info),
     };
-    if (previous && next) {
-      for (const key of ["Cmd", "Entrypoint", "WorkingDir", "User", "Healthcheck"] as const) {
-        if (isDeepStrictEqual(info.Config[key], previous.Config[key])) (config as any)[key] = next.Config[key];
-      }
-      const inherited = new Map((previous.Config.Env || []).map(value => [value.split("=", 1)[0], value]));
-      const environment = new Map((next.Config.Env || []).map(value => [value.split("=", 1)[0], value]));
-      for (const value of info.Config.Env || []) {
-        const key = value.split("=", 1)[0];
-        if (key !== this.predecessorVariable && inherited.get(key) !== value) environment.set(key, value);
-      }
-      environment.set(this.predecessorVariable, `${this.predecessorVariable}=${info.Id}`);
-      config.Env = [...environment.values()];
-      config.Labels = {...next.Config.Labels};
-      for (const [key, value] of Object.entries(info.Config.Labels || {})) {
-        if (previous.Config.Labels?.[key] !== value) config.Labels[key] = value;
-      }
-    }
+    config.Env = [...(config.Env || []).filter(value => !value.startsWith(`${this.predecessorVariable}=`)), `${this.predecessorVariable}=${info.Id}`];
     return config;
   }
 
@@ -167,17 +167,10 @@ export default class SelfUpdateService {
     if (info.HostConfig.AutoRemove) throw new Error("Cannot roll back an AutoRemove container");
     const image = await docker.getImage(info.Config.Image).inspect();
     if (image.Id !== imageId) throw new Error("Image reference changed before self-update");
-    if (info.Mounts.some(mount => mount.Type === "volume" && !mount.Name)) {
-      // Legacy destination-only binds can omit Name in container inspect.
-      // Resolve through Docker's volume metadata, not a storage-path guess.
-      const {Volumes} = await docker.listVolumes();
-      for (const mount of info.Mounts) {
-        if (mount.Type === "volume" && !mount.Name) {
-          mount.Name = Volumes?.find(volume => volume.Mountpoint === mount.Source)?.Name;
-        }
-      }
-    }
-    const previous = await docker.getImage(info.Image).inspect();
+    // Legacy destination-only binds can omit Name in container inspect.
+    await resolveVolumeNames(docker, info);
+    const previous = await docker.getImage(info.Image).inspect().catch(() => this.handedOverPreviousImage());
+    if (!previous) console.warn(`Could not inspect the previous image ${info.Image}; keeping the container's settings as they are`);
     const config = this.buildConfig(info, previous, image);
     const name = config.name!;
     const endpoints: Record<string, any> = {};

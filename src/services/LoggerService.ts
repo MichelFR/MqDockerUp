@@ -7,9 +7,8 @@ const packageJson = require("../../package");
 
 const logsDirectory = path.join(__dirname, 'logs');
 
-if (!fs.existsSync(logsDirectory)) {
-  fs.mkdirSync(logsDirectory);
-}
+// recursive: no error when another process (e.g. a parallel test worker) created it first.
+fs.mkdirSync(logsDirectory, { recursive: true });
 
 const logFormat = winston.format.combine(
   winston.format.colorize(),

@@ -1,18 +1,14 @@
 import { httpGet } from "./HttpClient";
+import { dockerHubRepository, isDockerHubImage, parseImageReference } from "../utils/imageReference";
 
 export default class PullProgressService {
   public static async getLayerSizes(image: string, os: string, architecture: string): Promise<Record<string, number> | null> {
     try {
-      const parts = image.split("/");
-      const explicitRegistry = parts.length > 1 && (parts[0].includes(".") || parts[0].includes(":"));
-      const registry = explicitRegistry ? parts.shift()! : "docker.io";
-      const reference = parts.join("/");
-      const at = reference.indexOf("@");
-      const colon = reference.lastIndexOf(":");
-      let repository = at >= 0 ? reference.slice(0, at) : colon >= 0 ? reference.slice(0, colon) : reference;
-      const tag = at >= 0 ? reference.slice(at + 1) : colon >= 0 ? reference.slice(colon + 1) : "latest";
-      if (registry === "docker.io" && !repository.includes("/")) repository = `library/${repository}`;
-      const host = registry === "docker.io" ? "registry-1.docker.io" : registry;
+      const parsed = parseImageReference(image);
+      const dockerHub = isDockerHubImage(image);
+      const repository = dockerHub ? dockerHubRepository(image) : parsed.repository;
+      const tag = parsed.digest ?? parsed.tag ?? "latest";
+      const host = dockerHub ? "registry-1.docker.io" : parsed.registry;
       const options = { headers: {
         Accept: "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
       } as Record<string, string>, timeout: 10000, redirect: "manual" as const, validateStatus: (status: number) => status === 200 || status === 401 };

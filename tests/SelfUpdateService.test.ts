@@ -175,6 +175,49 @@ describe("SelfUpdateService", () => {
     expect(config.Labels["mqdockerup.ignore_container"]).toBe("true");
   });
 
+  describe("Docker's containerd image store (old image gone by ID after the pull)", () => {
+    const previous = {Config: {Cmd: ["npm", "run", "start"], Entrypoint: ["docker-entrypoint.sh"], Env: ["NODE_ENV=production"], Labels: {}}};
+    const next = {Id: imageId, Config: {Cmd: ["node", "dist/index.js"], Entrypoint: ["/sbin/tini", "--"], Env: ["NODE_ENV=production"], Labels: {}}};
+
+    beforeEach(() => {
+      docker.getImage.mockImplementation((ref: string) => ({
+        inspect: ref === info.Image ? jest.fn().mockRejectedValue({statusCode: 404}) : jest.fn().mockResolvedValue(next),
+        remove: jest.fn(),
+      }));
+    });
+    afterEach(() => { delete process.env[SelfUpdateService.previousImageVariable]; });
+
+    test("the helper runs the new image and receives the previous image's defaults", async () => {
+      jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
+      const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), start: jest.fn(), wait: jest.fn().mockResolvedValue({StatusCode: 0}), remove: jest.fn()};
+      docker.createContainer.mockResolvedValue(helper);
+      await SelfUpdateService.start(docker, info, undefined, previous as any);
+      const config = docker.createContainer.mock.calls[0][0];
+      expect(config.Image).toBe(imageId);
+      const handedOver = config.Env.find((value: string) => value.startsWith(`${SelfUpdateService.previousImageVariable}=`));
+      expect(JSON.parse(Buffer.from(handedOver.slice(handedOver.indexOf("=") + 1), "base64").toString())).toEqual({Config: previous.Config});
+    });
+
+    test("replace() uses the handed-over defaults when it cannot inspect the old image", async () => {
+      info.Config = {...info.Config, Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start"]};
+      process.env[SelfUpdateService.previousImageVariable] = Buffer.from(JSON.stringify({Config: previous.Config})).toString("base64");
+      await SelfUpdateService.replace(docker, id, imageId);
+      expect(docker.createContainer).toHaveBeenCalledWith(expect.objectContaining({
+        Entrypoint: ["/sbin/tini", "--"], Cmd: ["node", "dist/index.js"],
+      }));
+    });
+
+    test("replace() keeps the container's settings when no defaults were handed over", async () => {
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      info.Config = {...info.Config, Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start"]};
+      await SelfUpdateService.replace(docker, id, imageId);
+      expect(docker.createContainer).toHaveBeenCalledWith(expect.objectContaining({
+        Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start"],
+      }));
+      expect(console.warn).toHaveBeenCalled();
+    });
+  });
+
   test("failed helper startup retains diagnostics without stopping this instance", async () => {
     jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
     const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), wait: jest.fn().mockResolvedValue({StatusCode: 1}), start: jest.fn().mockRejectedValue(new Error("start failed")), remove: jest.fn()};
@@ -253,6 +296,25 @@ describe("SelfUpdateService", () => {
     expect(config.Labels).toEqual({version: "new", added: "new", custom: "yes"});
     info.Config.Cmd = ["custom"];
     expect(SelfUpdateService.buildConfig(info, previous, next).Cmd).toEqual(["custom"]);
+  });
+
+  test("lets Docker generate the replacement's hostname unless one was set", () => {
+    info.Config.Hostname = id.substring(0, 12);
+    expect(SelfUpdateService.buildConfig(info)).not.toHaveProperty("Hostname");
+    info.Config.Hostname = "custom-updater-hostname";
+    expect(SelfUpdateService.buildConfig(info).Hostname).toBe("custom-updater-hostname");
+  });
+
+  test("drops ports and volumes only the previous image declared and keeps the user's", () => {
+    info.Config = {...info.Config, ExposedPorts: {"80/tcp": {}, "9000/tcp": {}}, Volumes: {"/old": {}}, StopSignal: "SIGQUIT"};
+    const previous: any = {Config: {ExposedPorts: {"80/tcp": {}}, Volumes: {"/old": {}}, StopSignal: "SIGQUIT"}};
+    const next: any = {Config: {ExposedPorts: {"8080/tcp": {}}}};
+    const config = SelfUpdateService.buildConfig(info, previous, next);
+    expect(config.ExposedPorts).toEqual({"8080/tcp": {}, "9000/tcp": {}});
+    expect(config).not.toHaveProperty("Volumes");
+    expect(config.StopSignal).toBeUndefined();
+    // The anonymous volume itself stays attached through HostConfig.
+    expect(config.HostConfig!.Binds).toContain("anonymous-data:/anonymous:rw");
   });
 
   describe("update from an image started by npm to one started by node under tini", () => {

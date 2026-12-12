@@ -111,10 +111,13 @@ describe("DockerService update progress lifecycle", () => {
     jest.spyOn(SelfUpdateService, "isSelf").mockReturnValue(true);
     jest.spyOn(ConfigService, "getConfig").mockReturnValue({main: {selfUpdateTimeout: "900"}});
     const start = jest.spyOn(SelfUpdateService, "start").mockResolvedValue();
+    const previousImage = { Id: "image-id", Config: { Cmd: ["old"] } };
+    (DockerService.docker.getImage as jest.Mock).mockReturnValue({ inspect: jest.fn().mockResolvedValue(previousImage), remove: jest.fn() });
     const { operation } = await begin();
     finish(null);
     await operation;
-    expect(start).toHaveBeenCalledWith(DockerService.docker, info, "900");
+    // The old image is inspected before the pull and handed to the helper.
+    expect(start).toHaveBeenCalledWith(DockerService.docker, info, "900", previousImage);
     expect(old.stop).not.toHaveBeenCalled();
     expect(DockerService.docker.createContainer).not.toHaveBeenCalled();
   });

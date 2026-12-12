@@ -12,6 +12,8 @@ MqDockerUp is a tool that allows you to monitor and update your docker container
 
 MqDockerUp uses various Docker Registry APIs (DockerHub/GHCR/LSCR) to get information about containers and images. It then makes a request to the Docker Hub API to get information about the latest image tags. If there is a new version, it will publish the change to a specified MQTT broker.
 
+When a container is updated, it is recreated with the same settings, volumes (including anonymous ones) and networks, and picks up the new image's defaults (command, entrypoint, environment, labels, ...) wherever you did not override them. Containers whose image is pinned by digest (e.g. `postgres:16@sha256:...`) are always reported as up to date and are not updated; change the image reference to update them.
+
 ## How to use
 
 ### Standalone application

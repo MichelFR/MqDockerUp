@@ -43,6 +43,15 @@ describe("manifest layer sizes", () => {
     expect(calls[1].init.redirect).toBe("manual");
     expect(calls[2].headers.authorization).toBe("Bearer test");
   });
+  test.each([
+    ["index.docker.io/httpd:2.4", "https://registry-1.docker.io/v2/library/httpd/manifests/2.4"],
+    [`docker.io/httpd:2.4@sha256:${"c".repeat(64)}`, `https://registry-1.docker.io/v2/library/httpd/manifests/sha256:${"c".repeat(64)}`],
+    ["localhost/team/app", "https://localhost/v2/team/app/manifests/latest"],
+  ])("requests the manifest of %s from its registry", async (image, url) => {
+    get.mockResolvedValueOnce(jsonResponse({ layers: [{ digest: `sha256:${"a".repeat(64)}`, size: 1 }] }));
+    expect(await PullProgressService.getLayerSizes(image, "linux", "amd64")).toEqual({ aaaaaaaaaaaa: 1 });
+    expect(fetchCalls(get)[0].url).toBe(url);
+  });
   test.each([0, 32, 1234])("counts duplicate layers of size %s once", async size => {
     const layer = { digest: `sha256:${"a".repeat(64)}`, size };
     get.mockResolvedValueOnce(jsonResponse({ layers: [layer, layer] }));

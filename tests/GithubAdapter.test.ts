@@ -42,6 +42,12 @@ describe('GithubAdapter', () => {
       expect(url).toEqual('https://ghcr.io/v2/user/image/manifests/customTag');
     });
 
+    it('keeps every path component of a nested repository', () => {
+      const adapter = new GithubAdapter('ghcr.io/org/team/image', 'dev');
+
+      expect(adapter['getImageUrl']()).toEqual('https://ghcr.io/v2/org/team/image/manifests/dev');
+    });
+
     it('should return the correct URL with latest tag', () => {
       const adapter = new GithubAdapter('ghcr.io/user/image', 'latest');
       const url = adapter['getImageUrl']();

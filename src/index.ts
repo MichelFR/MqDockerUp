@@ -481,3 +481,6 @@ process.on("SIGINT", () => exitHandler(0));
 process.on("SIGTERM", () => exitHandler(0));
 process.on("uncaughtException", (error) => exitHandler(1, error));
 process.on("unhandledRejection", (error) => exitHandler(1, error));
+
+// Shutdown signals are handled from here on (the CI image check waits for this).
+logger.info("MqDockerUp started");

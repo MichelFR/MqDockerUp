@@ -12,6 +12,8 @@ import {mqttClient} from "../index";
 import PullProgressService from "./PullProgressService";
 import SelfUpdateService from "./SelfUpdateService";
 import ConfigService from "./ConfigService";
+import {mergeImageDefaults, preserveAnonymousVolumes, resolveVolumeNames} from "../utils/containerConfig";
+import {dockerHubRepository, isDockerHubImage, parseImageReference} from "../utils/imageReference";
 import {alignPrimaryMacAddress, copyEndpointConfig, dropUnsupportedMacAddresses} from "../utils/networkEndpoints";
 
 /**
@@ -206,11 +208,7 @@ export default class DockerService {
    * @returns The private registry or `null` if it is not found.
    */
   public static getPrivateRegistry(imageName: string): string | null {
-    const parts = imageName.split("/");
-    if (parts.length >= 2) {
-      return parts[0];
-    }
-    return null;
+    return parseImageReference(imageName).registry ?? null;
   }
 
   /**
@@ -230,16 +228,17 @@ export default class DockerService {
    * Gets the source repository for the specified Docker image.
    * @param imageName - The name of the Docker image.
    * @param imageTag - The tag of the Docker image.
+   * @param localImage - The local image to read the source label from; defaults to imageName:imageTag.
    * @returns A promise that resolves to the source repository URL.
    * @throws An error if the source repository could not be found.
    */
-  public static async getSourceRepo(imageName: string, imageTag: string): Promise<string | null> {
+  public static async getSourceRepo(imageName: string, imageTag: string, localImage = `${imageName}:${imageTag}`): Promise<string | null> {
     const cacheKey = `${imageName}:${imageTag}`;
     if (DockerService.SourceUrlCache.has(cacheKey)) {
       return DockerService.SourceUrlCache.get(cacheKey) ?? null;
     }
 
-    const url = await DockerService.lookupSourceRepo(imageName, imageTag);
+    const url = await DockerService.lookupSourceRepo(imageName, localImage);
     // Cache misses too: the answer does not change between checks, and
     // re-asking Docker Hub for every unlabeled image on every cycle is
     // pointless load.
@@ -251,8 +250,8 @@ export default class DockerService {
    * Looks up the source repository for an image, first via the OCI source
    * label and then via the Docker Hub description.
    */
-  private static async lookupSourceRepo(imageName: string, imageTag: string): Promise<string | null> {
-    const labels = await DockerService.getImageInfo(`${imageName}:${imageTag}`)
+  private static async lookupSourceRepo(imageName: string, localImage: string): Promise<string | null> {
+    const labels = await DockerService.getImageInfo(localImage)
       .then((info) => info.Config.Labels)
       .catch((error) => {
         logger.error("Error getting image info:", error);
@@ -262,7 +261,10 @@ export default class DockerService {
       return labels["org.opencontainers.image.source"];
     }
 
-    const dockerHubUrl = `https://hub.docker.com/v2/repositories/${imageName}`;
+    if (!isDockerHubImage(imageName)) {
+      return null;
+    }
+    const dockerHubUrl = `https://hub.docker.com/v2/repositories/${dockerHubRepository(imageName)}`;
     const response = await httpGet(dockerHubUrl).catch((error) => {
       if (error?.status === 404) {
         logger.info(`Repository not found: ${imageName}`);
@@ -413,6 +415,10 @@ export default class DockerService {
           // another backup suffix onto the name and recreate it under that.
           throw new Error(`Container ${currentName} is a backup from an interrupted update. Rename it back (docker rename ${currentName} ${currentName.replace(/_mqdockerup_old(_[0-9a-f]{12})?$/, "")}), then update again.`);
         }
+        if (parseImageReference(info.Config.Image).digest) {
+          // Pulling the same digest can never change anything.
+          throw new Error(`Container ${currentName} runs an image pinned by digest (${info.Config.Image}), which cannot be updated. Change the image reference to update it.`);
+        }
         if (info.Config.Image.toLowerCase().includes("mqdockerup") && !SelfUpdateService.canUpdate(info)) {
           throw new Error("Cannot safely hand off an unidentified or unsupported MqDockerUp container");
         }
@@ -426,7 +432,13 @@ export default class DockerService {
         }
         const oldImageId = info.Image;
         const image = info.Config.Image;
-        const imageName = image.split(":")[0];
+        // Inspect the old image before pulling: once the pull moves the tag,
+        // Docker's containerd image store may no longer find it by ID. Its
+        // defaults tell image settings apart from the user's own.
+        const previousImage = await DockerService.getImageInfo(oldImageId).catch((error: any) => {
+          logger.warn(`Could not inspect image ${oldImageId}, keeping the container's settings as they are: ${error?.message || error}`);
+          return undefined;
+        });
 
         // Store layer progress here
         await HomeassistantService.publishUpdateProgressMessage(info, mqttClient, null, true);
@@ -461,7 +473,7 @@ export default class DockerService {
                   await HomeassistantService.publishUpdateProgressMessage(info, mqttClient, reliableProgress ? 100 : null, true);
 
                   if (SelfUpdateService.isSelf(info)) {
-                    await SelfUpdateService.start(DockerService.docker, info, DockerService.getSelfUpdateTimeout());
+                    await SelfUpdateService.start(DockerService.docker, info, DockerService.getSelfUpdateTimeout(), previousImage);
                     resolve();
                     return;
                   }
@@ -469,34 +481,30 @@ export default class DockerService {
                   const { endpointsConfig, primaryNetwork } = DockerService.buildNetworkEndpointsConfig(info, containerId);
                   await dropUnsupportedMacAddresses(DockerService.docker, endpointsConfig);
 
+                  const nextImage = previousImage && await DockerService.getImageInfo(image).catch((error: any) => {
+                    logger.warn(`Could not inspect image ${image}, keeping the container's settings as they are: ${error?.message || error}`);
+                    return undefined;
+                  });
+                  // Anonymous volumes are reattached instead of replaced by
+                  // new, empty ones; binds, named volumes and tmpfs are kept.
+                  await resolveVolumeNames(DockerService.docker, info);
+
                   const containerConfig: any = {
-                    ...info,
-                    ...info.Config,
-                    ...info.HostConfig,
+                    ...mergeImageDefaults(info, previousImage, nextImage),
                     // info.Name includes a leading slash, which causes the name
                     // to be dropped when recreating the container. Strip it so the
                     // container keeps its original name after an update.
                     name: info.Name.startsWith("/") ? info.Name.substring(1) : info.Name,
                     Image: image,
+                    HostConfig: preserveAnonymousVolumes(info),
                   };
 
                   if (primaryNetwork) {
                     containerConfig.NetworkingConfig = {
                       EndpointsConfig: { [primaryNetwork]: endpointsConfig[primaryNetwork] },
                     };
-                  }
-
-                  // The container will start with a new ID
-                  containerConfig.Id = "";
-
-                  if (primaryNetwork) {
                     alignPrimaryMacAddress(containerConfig, endpointsConfig[primaryNetwork], true);
                   }
-
-                  // Mounts need no special handling: info.HostConfig.Binds and
-                  // info.HostConfig.Mounts are passed through verbatim, which
-                  // preserves bind mounts, named volumes, tmpfs, and all their
-                  // flags exactly as the container was created with.
 
                   logger.debug(`Container config prepared for update: ${JSON.stringify(containerConfig, null, 2)}`);
 
@@ -566,6 +574,7 @@ export default class DockerService {
                     // container name and live on for the new container, so they
                     // must not be cleared when the destroy event arrives.
                     await DatabaseService.deleteContainer(containerId);
+                    // Without v: its anonymous volumes now belong to the new container.
                     await container.remove();
 
                     // Get the new container info for MQTT updates
@@ -577,9 +586,10 @@ export default class DockerService {
                         .getImage(oldImageId)
                         .remove({ force: true }, (err, data) => {
                           if (err) {
-                            // Ignore 409 conflict errors - image is still in use by another container
-                            if (err.statusCode === 409) {
-                              logger.debug("Old image still in use by other containers, skipping removal");
+                            // 409: still in use by another container. 404: already gone,
+                            // e.g. the containerd image store dropped it when the pull moved the tag.
+                            if (err.statusCode === 409 || err.statusCode === 404) {
+                              logger.debug(`Old image not removed (${err.statusCode === 409 ? "still in use by other containers" : "already gone"})`);
                             } else {
                               logger.error("Error removing old image: " + err);
                             }
