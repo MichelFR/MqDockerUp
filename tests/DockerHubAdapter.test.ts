@@ -11,6 +11,14 @@ describe('DockerHubAdapter', () => {
 
   test('canHandleImage should return false for non-DockerHub images', () => {
     expect(DockerhubAdapter.canHandleImage('unsupported.registry.com/image')).toBe(false);
+    expect(DockerhubAdapter.canHandleImage('myreg:5000/image')).toBe(false);
+    expect(DockerhubAdapter.canHandleImage('localhost/image')).toBe(false);
+  });
+
+  test('canHandleImage should accept every Docker Hub host name (#107)', () => {
+    expect(DockerhubAdapter.canHandleImage('index.docker.io/user/image')).toBe(true);
+    expect(DockerhubAdapter.canHandleImage('registry-1.docker.io/user/image')).toBe(true);
+    expect(DockerhubAdapter.canHandleImage('docker.io/nginx')).toBe(true);
   });
 
   test('canHandleImage should return true for DockerHub images without explicit registry', () => {
@@ -32,6 +40,19 @@ describe('DockerHubAdapter', () => {
       const url = adapter['getImageUrl']();
 
       expect(url).toEqual('https://hub.docker.com/v2/repositories/user/image/tags/latest');
+    });
+
+    it.each(['docker.io/nginx', 'index.docker.io/nginx', 'registry-1.docker.io/nginx'])('adds the library namespace to the official image %s (#107)', (image) => {
+      const adapter = new DockerhubAdapter(image, '1.27');
+
+      expect(adapter['getImageUrl']()).toEqual('https://hub.docker.com/v2/repositories/library/nginx/tags/1.27');
+      expect(adapter['getRegistryLocation']()).toEqual({ baseUrl: 'https://registry-1.docker.io/v2', repoPath: 'library/nginx' });
+    });
+
+    it('should strip any Docker Hub host from a user image', () => {
+      const adapter = new DockerhubAdapter('index.docker.io/user/image');
+
+      expect(adapter['getImageUrl']()).toEqual('https://hub.docker.com/v2/repositories/user/image/tags/latest');
     });
 
     it('should return the correct URL with a custom tag', () => {

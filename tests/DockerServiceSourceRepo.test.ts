@@ -49,6 +49,34 @@ describe("DockerService.getSourceRepo", () => {
     expect(inspect).toHaveBeenCalledTimes(1);
   });
 
+  test.each([
+    ["docker.io/nginx", "library/nginx"],
+    ["index.docker.io/nginx", "library/nginx"],
+    ["nginx", "library/nginx"],
+    ["docker.io/acme/app", "acme/app"],
+  ])("asks Docker Hub for the repository of %s (#107)", async (image, repository) => {
+    inspect.mockResolvedValue({ Config: { Labels: {} } });
+    fetchMock.mockImplementation(async () => emptyResponse(404));
+    jest.spyOn(logger, "info").mockImplementation(() => logger);
+
+    expect(await DockerService.getSourceRepo(image, "latest")).toBeNull();
+    expect(fetchCalls(fetchMock)[0].url).toBe(`https://hub.docker.com/v2/repositories/${repository}`);
+  });
+
+  test("does not ask Docker Hub about images from other registries", async () => {
+    inspect.mockResolvedValue({ Config: { Labels: {} } });
+
+    expect(await DockerService.getSourceRepo("ghcr.io/acme/app", "latest")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("reads the source label from the given local image", async () => {
+    inspect.mockResolvedValue({ Config: { Labels: { "org.opencontainers.image.source": "https://github.com/acme/app" } } });
+
+    expect(await DockerService.getSourceRepo("acme/app", "1.0", "sha256:local")).toBe("https://github.com/acme/app");
+    expect(DockerService.docker.getImage).toHaveBeenCalledWith("sha256:local");
+  });
+
   test("caches a Docker Hub hit", async () => {
     inspect.mockResolvedValue({ Config: { Labels: {} } });
     fetchMock.mockImplementation(async () => jsonResponse({ full_description: "Source code on [GitHub](https://github.com/acme/app), enjoy" }));

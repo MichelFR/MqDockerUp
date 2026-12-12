@@ -1,5 +1,6 @@
 import logger from "../services/LoggerService";
 import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
+import { parseImageReference } from "../utils/imageReference";
 
 export class LscrAdapter extends ImageRegistryAdapter {
     private static readonly DOCKER_API_URL = 'https://hub.docker.com/v2/repositories';
@@ -30,7 +31,7 @@ export class LscrAdapter extends ImageRegistryAdapter {
     }
 
     private getImageUrl(): string {
-        const image = this.image.replace('lscr.io/', '');
+        const image = parseImageReference(this.image).repository;
 
         return `${LscrAdapter.DOCKER_API_URL}/${image}/tags?name=${this.tag}`;
     }
@@ -57,7 +58,7 @@ export class LscrAdapter extends ImageRegistryAdapter {
 
     protected getRegistryLocation(): RegistryLocation {
         // lscr.io redirects to Docker Hub's registry, which also hosts the images
-        return { baseUrl: LscrAdapter.REGISTRY_API_URL, repoPath: this.image.replace('lscr.io/', '') };
+        return { baseUrl: LscrAdapter.REGISTRY_API_URL, repoPath: parseImageReference(this.image).repository };
     }
 
     protected getRegistryAuthHeaders(location: RegistryLocation): Promise<Record<string, string>> {

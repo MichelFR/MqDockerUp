@@ -1,6 +1,7 @@
 import ConfigService from "../services/ConfigService";
 import logger from "../services/LoggerService";
 import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
+import { parseImageReference } from "../utils/imageReference";
 
 const config = ConfigService.getConfig();
 
@@ -37,9 +38,8 @@ export class GithubAdapter extends ImageRegistryAdapter {
     }
 
     private getImageUrl(): string {
-        const imageNameWithTag = this.image.split(':')[0];
-        const [registry, user, image] = imageNameWithTag.split('/');
-        return `https://${registry}/v2/${user}/${image}/manifests/${this.tag}`;
+        const { registry, repository } = parseImageReference(this.image);
+        return `https://${registry}/v2/${repository}/manifests/${this.tag}`;
     }
 
     async checkForNewDigest(): Promise<{ newDigest: string; }> {
@@ -65,7 +65,7 @@ export class GithubAdapter extends ImageRegistryAdapter {
         // Same as checkForNewDigest: without a token the registry API is not queried
         if (!config?.accessTokens?.github) return null;
 
-        const [registry, ...repoPath] = this.image.split(':')[0].split('/');
-        return { baseUrl: `https://${registry}/v2`, repoPath: repoPath.join('/') };
+        const { registry, repository } = parseImageReference(this.image);
+        return { baseUrl: `https://${registry}/v2`, repoPath: repository };
     }
 }

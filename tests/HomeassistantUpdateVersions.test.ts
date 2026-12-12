@@ -162,6 +162,74 @@ describe("HomeassistantService.publishImageUpdateMessage", () => {
   });
 });
 
+describe("HomeassistantService with images pinned by digest (#221)", () => {
+  const PINNED = `sha256:0335${"d".repeat(60)}`;
+
+  function setup(label?: string) {
+    const inspect = jest.spyOn(DockerService, "getImageInfo").mockResolvedValue({
+      RepoDigests: [`tensorchord/pgvecto-rs@${PINNED}`],
+      Config: { Labels: label ? { "org.opencontainers.image.version": label } : {} },
+    } as any);
+    const registry = jest.spyOn(DockerService, "getImageNewDigest").mockResolvedValue(NEW);
+    const source = jest.spyOn(DockerService, "getSourceRepo").mockResolvedValue(null);
+    jest.spyOn(TopicService, "getDeviceName").mockReturnValue("db");
+    jest.spyOn(TopicService, "getUpdateTopic").mockReturnValue("ha/update/db/config");
+    return { inspect, registry, source };
+  }
+
+  beforeEach(() => {
+    jest.restoreAllMocks();
+    HomeassistantService.resetPublishCache();
+  });
+
+  test("reports a tag pinned by digest as up to date without asking the registry", async () => {
+    const { inspect, registry, source } = setup();
+    const client = { publish: jest.fn() };
+    const container: any = { Id: "c1", Name: "/db", Image: "sha256:localimage", Config: { Image: `tensorchord/pgvecto-rs:pg14-v0.1.11@${PINNED}` } };
+
+    await HomeassistantService.publishImageUpdateMessage(container, client);
+
+    expect(registry).not.toHaveBeenCalled();
+    expect(inspect).toHaveBeenCalledWith("sha256:localimage");
+    expect(source).toHaveBeenCalledWith("tensorchord/pgvecto-rs", "pg14-v0.1.11", "sha256:localimage");
+    const payload = JSON.parse(client.publish.mock.calls[0][1]);
+    expect(payload.installed_version).toBe("pg14-v0.1.11: 0335dddddddd");
+    expect(payload.latest_version).toBe(payload.installed_version);
+    expect(payload.title).toBe("tensorchord/pgvecto-rs:pg14-v0.1.11@sha256:0335dddddddd");
+  });
+
+  test("uses the version label of an image pinned without a tag", async () => {
+    const { registry } = setup("0.1.11");
+    const client = { publish: jest.fn() };
+    const container: any = { Id: "c1", Name: "/db", Image: "sha256:localimage", Config: { Image: `tensorchord/pgvecto-rs@${PINNED}` } };
+
+    await HomeassistantService.publishImageUpdateMessage(container, client);
+
+    expect(registry).not.toHaveBeenCalled();
+    const payload = JSON.parse(client.publish.mock.calls[0][1]);
+    expect(payload.installed_version).toBe("0.1.11");
+    expect(payload.latest_version).toBe("0.1.11");
+    expect(payload.title).toBe("tensorchord/pgvecto-rs@sha256:0335dddddddd");
+  });
+
+  test("shows the image and tag of a pinned image on its device", async () => {
+    const client = { publish: jest.fn() };
+    const container: any = {
+      Id: "c1", Name: "/db", Image: "sha256:localimage", Config: { Image: `myreg:5000/team/app:1.2@${PINNED}` },
+      State: { Status: "running" }, HostConfig: {},
+    };
+    jest.spyOn(TopicService, "getDeviceName").mockReturnValue("db");
+    jest.spyOn(TopicService, "getStateTopic").mockReturnValue("ha/state/db");
+
+    await HomeassistantService.publishContainerMessage(container, client);
+
+    const payload = JSON.parse(client.publish.mock.calls[0][1]);
+    expect(payload.dockerImage).toBe("myreg:5000/team/app");
+    expect(payload.dockerTag).toBe("1.2");
+    expect(payload.dockerRegistry).toBe("Not Found");
+  });
+});
+
 describe("HomeassistantService.getReleaseUrl", () => {
   test.each([
     [null, null],

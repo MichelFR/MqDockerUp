@@ -1,5 +1,6 @@
 import logger from "../services/LoggerService";
 import { ImageRegistryAdapter, RegistryLocation } from "./ImageRegistryAdapter";
+import { dockerHubRepository, isDockerHubImage } from "../utils/imageReference";
 
 export class DockerhubAdapter extends ImageRegistryAdapter {
     private static readonly DOCKER_API_URL = 'https://hub.docker.com/v2/repositories';
@@ -16,39 +17,11 @@ export class DockerhubAdapter extends ImageRegistryAdapter {
     }
 
     static canHandleImage(image: string): boolean {
-        try {
-            const url = new URL(`https://${image}`);
-            const host = url.hostname;
-    
-            // check if the host is exactly 'docker.io'
-            const isDockerIo = host === 'docker.io';
-    
-            const parts = image.split("/");
-            const isDefaultDocker = parts.length === 1 || (parts.length === 2 && !parts[0].includes("."));
-    
-            return isDockerIo || isDefaultDocker;
-        } catch (error) {
-            // if the image string is not a valid URL, it's not a Docker image
-            return false;
-        }
+        return isDockerHubImage(image);
     }
 
     private getImageUrl(): string {
-        const parts = this.image.split("/");
-        let repoPath: string;
-
-        if (parts.length === 1) {
-            // Official Docker library image (e.g., "nginx")
-            repoPath = `library/${parts[0]}`;
-        } else if (parts[0].includes(".") || parts[0].includes(":")) {
-            // Has a registry prefix (e.g., "docker.io/user/image" or "my-registry.com/user/image")
-            repoPath = parts.slice(1).join("/");
-        } else {
-            // No registry prefix, just user/image
-            repoPath = parts.join("/");
-        }
-
-        return `${DockerhubAdapter.DOCKER_API_URL}/${repoPath}/tags/${this.tag}`;
+        return `${DockerhubAdapter.DOCKER_API_URL}/${dockerHubRepository(this.image)}/tags/${this.tag}`;
     }
     
     async checkForNewDigest(): Promise<{ newDigest: string; }> {
@@ -72,14 +45,8 @@ export class DockerhubAdapter extends ImageRegistryAdapter {
         }
     }
 
-    private getRepoPath(): string {
-        return this.getImageUrl()
-            .replace(`${DockerhubAdapter.DOCKER_API_URL}/`, "")
-            .replace(`/tags/${this.tag}`, "");
-    }
-
     protected getRegistryLocation(): RegistryLocation {
-        return { baseUrl: DockerhubAdapter.REGISTRY_API_URL, repoPath: this.getRepoPath() };
+        return { baseUrl: DockerhubAdapter.REGISTRY_API_URL, repoPath: dockerHubRepository(this.image) };
     }
 
     protected getRegistryAuthHeaders(location: RegistryLocation): Promise<Record<string, string>> {

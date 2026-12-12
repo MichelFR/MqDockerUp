@@ -255,6 +255,25 @@ describe("SelfUpdateService", () => {
     expect(SelfUpdateService.buildConfig(info, previous, next).Cmd).toEqual(["custom"]);
   });
 
+  test("lets Docker generate the replacement's hostname unless one was set", () => {
+    info.Config.Hostname = id.substring(0, 12);
+    expect(SelfUpdateService.buildConfig(info)).not.toHaveProperty("Hostname");
+    info.Config.Hostname = "custom-updater-hostname";
+    expect(SelfUpdateService.buildConfig(info).Hostname).toBe("custom-updater-hostname");
+  });
+
+  test("drops ports and volumes only the previous image declared and keeps the user's", () => {
+    info.Config = {...info.Config, ExposedPorts: {"80/tcp": {}, "9000/tcp": {}}, Volumes: {"/old": {}}, StopSignal: "SIGQUIT"};
+    const previous: any = {Config: {ExposedPorts: {"80/tcp": {}}, Volumes: {"/old": {}}, StopSignal: "SIGQUIT"}};
+    const next: any = {Config: {ExposedPorts: {"8080/tcp": {}}}};
+    const config = SelfUpdateService.buildConfig(info, previous, next);
+    expect(config.ExposedPorts).toEqual({"8080/tcp": {}, "9000/tcp": {}});
+    expect(config).not.toHaveProperty("Volumes");
+    expect(config.StopSignal).toBeUndefined();
+    // The anonymous volume itself stays attached through HostConfig.
+    expect(config.HostConfig!.Binds).toContain("anonymous-data:/anonymous:rw");
+  });
+
   describe("update from an image started by npm to one started by node under tini", () => {
     // Images up to v2.3.0 inherited node:alpine's ENTRYPOINT and ran CMD ["npm", "run", "start"];
     // newer images run node directly under tini.

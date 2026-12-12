@@ -7,6 +7,7 @@ import IgnoreService from "./IgnoreService";
 import TopicService from "./TopicService";
 import {DEFAULT_PLATFORM, VERSION_LABEL} from "../registry-factory/ImageRegistryAdapter";
 import SelfUpdateService from "./SelfUpdateService";
+import {parseImageReference} from "../utils/imageReference";
 
 const config = ConfigService.getConfig();
 const packageJson = require("../../package");
@@ -372,7 +373,6 @@ export default class HomeassistantService {
     };
   }
 
-  /** Splits a container's image reference into repository and tag. */
   /**
    * Builds the installed/latest version strings for the Home Assistant update entity.
    * Update detection stays digest based: whenever the digests differ the two
@@ -412,9 +412,15 @@ export default class HomeassistantService {
     return { installedVersion: digestVersion(currentDigest), latestVersion: digestVersion(newDigest) };
   }
 
-  private static splitImage(container: ContainerInspectInfo): { image: string; tag: string } {
-    const [image, tag] = container.Config.Image.split(":");
-    return { image, tag: tag || "latest" };
+  /**
+   * Splits a container's image reference into image name, tag and pinned digest.
+   * An image pinned by digest alone reports the short digest as its tag.
+   */
+  private static splitImage(container: ContainerInspectInfo): { image: string; tag: string; digest?: string } {
+    const reference = parseImageReference(container.Config.Image);
+    const image = reference.registry ? `${reference.registry}/${reference.repository}` : reference.repository;
+    const tag = reference.tag ?? (reference.digest ? reference.digest.substring(0, 19) : "latest");
+    return { image, tag, digest: reference.digest };
   }
 
   /**
@@ -474,7 +480,11 @@ export default class HomeassistantService {
       }
     }
 
-    const { image, tag } = this.splitImage(container);
+    const { image, tag, digest } = this.splitImage(container);
+    if (digest) {
+      await this.publishPinnedImageMessage(container, client, image, tag, digest);
+      return;
+    }
 
     let imageInfo: ImageInspectInfo | null = null;
     try {
@@ -554,6 +564,38 @@ export default class HomeassistantService {
 
     if (!DockerService.updatingContainers.includes(container.Id)) {
       this.publishMessage(client, updateTopic, updatePayload, {retain: true});
+    }
+  }
+
+  /**
+   * Publishes the update entity state of a container whose image is pinned by
+   * digest: pulling it again can never change anything, so it is reported as
+   * up to date without asking the registry.
+   */
+  private static async publishPinnedImageMessage(container: ContainerInspectInfo, client: any, image: string, tag: string, digest: string) {
+    logger.debug(`Image ${container.Config.Image} is pinned by digest; skipping the update check`);
+    const imageInfo = await DockerService.getImageInfo(container.Image).catch((error: any) => {
+      logger.debug(`Could not inspect image ${container.Image}: ${error?.message || error}`);
+      return null;
+    });
+    const hasTag = parseImageReference(container.Config.Image).tag !== undefined;
+    const shortDigest = digest.replace(/^sha256:/, "");
+    const label = imageInfo?.Config?.Labels?.[VERSION_LABEL] || null;
+    const { installedVersion, latestVersion } = this.formatUpdateVersions(hasTag ? tag : "pinned", shortDigest, shortDigest, label, label);
+    const sourceRepo = await DockerService.getSourceRepo(image, tag, container.Image);
+    const releaseUrl = this.getReleaseUrl(sourceRepo);
+    const updatePayload = {
+      installed_version: installedVersion,
+      latest_version: latestVersion,
+      release_summary: "",
+      ...(releaseUrl ? { release_url: releaseUrl } : {}),
+      entity_picture: "https://raw.githubusercontent.com/MichelFR/MqDockerUp/refs/heads/main/assets/logo_200x200.png",
+      title: `${image}${hasTag ? `:${tag}` : ""}@${digest.substring(0, 19)}`,
+      in_progress: false,
+      update_percentage: null,
+    };
+    if (!DockerService.updatingContainers.includes(container.Id)) {
+      this.publishMessage(client, TopicService.getUpdateTopic(TopicService.getDeviceName(container)), updatePayload, {retain: true});
     }
   }
 

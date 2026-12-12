@@ -42,6 +42,31 @@ jobs:
       - name: Run tests
         run: npx jest --ci
 
+  docker-integration:
+    name: Update against real Docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Recreates real containers through DockerService.updateContainer on the
+      # runner's Docker daemon (volumes, image defaults, rollback, pinned images).
+      - name: Run real-Docker update tests
+        env:
+          MQDOCKERUP_DOCKER_TEST: "1"
+        run: npx jest --ci --runInBand tests/UpdateDocker.integration.test.ts tests/UpdateImageDefaults.integration.test.ts
+
   docker:
     name: Docker build (${{ matrix.platform }})
     runs-on: ubuntu-latest

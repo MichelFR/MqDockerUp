@@ -1,8 +1,8 @@
 import Docker, {ContainerInspectInfo} from "dockerode";
 import {readFileSync, writeFileSync, unlinkSync} from "fs";
 import {PassThrough} from "stream";
-import {isDeepStrictEqual} from "util";
 import path from "path";
+import {mergeImageDefaults, preserveAnonymousVolumes, resolveVolumeNames} from "../utils/containerConfig";
 import {alignPrimaryMacAddress, copyEndpointConfig, dropUnsupportedMacAddresses} from "../utils/networkEndpoints";
 
 /** Replaces this instance from a short-lived process that survives its shutdown. */
@@ -118,43 +118,12 @@ export default class SelfUpdateService {
   }
 
   public static buildConfig(info: ContainerInspectInfo, previous?: Docker.ImageInspectInfo, next?: Docker.ImageInspectInfo): Docker.ContainerCreateOptions {
-    const hostConfig = { ...info.HostConfig, Binds: [...(info.HostConfig.Binds || [])], Mounts: info.HostConfig.Mounts?.map(mount => ({...mount})) };
-    // Anonymous volumes have names in inspect.Mounts but not in HostConfig.
-    // Reuse them rather than silently allocating empty data volumes.
-    for (const mount of info.Mounts || []) {
-      if (mount.Type !== "volume") continue;
-      if (!mount.Name) throw new Error(`Cannot preserve unnamed volume at ${mount.Destination}`);
-      const anonymousBind = hostConfig.Binds.indexOf(mount.Destination);
-      if (anonymousBind !== -1) hostConfig.Binds[anonymousBind] = `${mount.Name}:${mount.Destination}:${mount.RW ? "rw" : "ro"}`;
-      const explicit = hostConfig.Mounts?.find(item => item.Target === mount.Destination);
-      if (explicit?.Type === "volume" && !explicit.Source) explicit.Source = mount.Name;
-      const configured = !!explicit ||
-        hostConfig.Binds.some(bind => bind.split(":")[1] === mount.Destination);
-      if (!configured) hostConfig.Binds.push(`${mount.Name}:${mount.Destination}:${mount.RW ? "rw" : "ro"}`);
-    }
     const config: Docker.ContainerCreateOptions = {
-      ...info.Config,
+      ...mergeImageDefaults(info, previous, next),
       name: info.Name.replace(/^\//, ""),
-      HostConfig: hostConfig,
-      Env: [...(info.Config.Env || []).filter(value => !value.startsWith(`${this.predecessorVariable}=`)), `${this.predecessorVariable}=${info.Id}`],
+      HostConfig: preserveAnonymousVolumes(info),
     };
-    if (previous && next) {
-      for (const key of ["Cmd", "Entrypoint", "WorkingDir", "User", "Healthcheck"] as const) {
-        if (isDeepStrictEqual(info.Config[key], previous.Config[key])) (config as any)[key] = next.Config[key];
-      }
-      const inherited = new Map((previous.Config.Env || []).map(value => [value.split("=", 1)[0], value]));
-      const environment = new Map((next.Config.Env || []).map(value => [value.split("=", 1)[0], value]));
-      for (const value of info.Config.Env || []) {
-        const key = value.split("=", 1)[0];
-        if (key !== this.predecessorVariable && inherited.get(key) !== value) environment.set(key, value);
-      }
-      environment.set(this.predecessorVariable, `${this.predecessorVariable}=${info.Id}`);
-      config.Env = [...environment.values()];
-      config.Labels = {...next.Config.Labels};
-      for (const [key, value] of Object.entries(info.Config.Labels || {})) {
-        if (previous.Config.Labels?.[key] !== value) config.Labels[key] = value;
-      }
-    }
+    config.Env = [...(config.Env || []).filter(value => !value.startsWith(`${this.predecessorVariable}=`)), `${this.predecessorVariable}=${info.Id}`];
     return config;
   }
 
@@ -167,16 +136,8 @@ export default class SelfUpdateService {
     if (info.HostConfig.AutoRemove) throw new Error("Cannot roll back an AutoRemove container");
     const image = await docker.getImage(info.Config.Image).inspect();
     if (image.Id !== imageId) throw new Error("Image reference changed before self-update");
-    if (info.Mounts.some(mount => mount.Type === "volume" && !mount.Name)) {
-      // Legacy destination-only binds can omit Name in container inspect.
-      // Resolve through Docker's volume metadata, not a storage-path guess.
-      const {Volumes} = await docker.listVolumes();
-      for (const mount of info.Mounts) {
-        if (mount.Type === "volume" && !mount.Name) {
-          mount.Name = Volumes?.find(volume => volume.Mountpoint === mount.Source)?.Name;
-        }
-      }
-    }
+    // Legacy destination-only binds can omit Name in container inspect.
+    await resolveVolumeNames(docker, info);
     const previous = await docker.getImage(info.Image).inspect();
     const config = this.buildConfig(info, previous, image);
     const name = config.name!;
