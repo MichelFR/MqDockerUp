@@ -487,15 +487,25 @@ export default class HomeassistantService {
     }
 
     let imageInfo: ImageInspectInfo | null = null;
+    let inspectError: any;
     try {
       // A failed self-update has already moved the tag. Report the image
       // actually running in the restored predecessor, not the pulled candidate.
       imageInfo = await DockerService.getImageInfo(SelfUpdateService.isSelf(container) ? container.Image : image + ":" + tag);
     } catch (error: any) {
+      inspectError = error;
+      if (error?.statusCode === 404 && SelfUpdateService.isSelf(container)) {
+        // After a rolled-back self-update the containerd image store no longer
+        // finds the running image by ID. The container's labels still carry the
+        // image's version label; without a known digest an update stays offered.
+        imageInfo = { RepoDigests: [], Config: { Labels: container.Config?.Labels ?? {} } } as unknown as ImageInspectInfo;
+      }
+    }
+    if (!imageInfo) {
       // Image no longer exists locally (e.g. pruned while the container is
       // stopped) — skip this container instead of crashing the whole app.
       logger.warn(
-        `Could not inspect image ${image}:${tag} for container ${container.Name?.substring(1) || container.Id}: ${error.message || error}`
+        `Could not inspect image ${image}:${tag} for container ${container.Name?.substring(1) || container.Id}: ${inspectError?.message || inspectError}`
       );
       return;
     }

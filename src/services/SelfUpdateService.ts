@@ -62,9 +62,10 @@ export default class SelfUpdateService {
    * @param timeoutSeconds Readiness deadline for the replacement (`main.selfUpdateTimeout`)
    */
   /**
-   * The helper runs this instance's own image, so it starts the helper script
-   * from the same layout this code runs from: compiled `dist/self-update.js`,
-   * or `src/self-update.ts` through ts-node when running from source.
+   * The helper runs this instance's own image (or, when the containerd image
+   * store no longer finds it after the pull, the new image), so it starts the
+   * helper script from the layout this code runs from: compiled
+   * `dist/self-update.js`, or `src/self-update.ts` through ts-node from source.
    */
   public static helperCommand(moduleFile: string = __filename): string[] {
     const servicesDir = path.dirname(moduleFile);
@@ -82,7 +83,16 @@ export default class SelfUpdateService {
     const socket = info.Mounts.find(mount => mount.Destination === this.socketPath)!;
     // With Docker's containerd image store the running image can no longer be
     // found by ID once the pull moved its tag; the helper then runs the new one.
-    const helperImage = await docker.getImage(info.Image).inspect().then(() => info.Image, () => image.Id);
+    // Contract between versions: the new image must run this helper command
+    // (dist/self-update.js <containerId> <imageId>, see helperCommand) and read
+    // the env vars below. CI checks dist/self-update.js exists in the image.
+    const helperImage = await docker.getImage(info.Image).inspect().then(
+      () => info.Image,
+      (error: any) => error?.statusCode === 404 ? image.Id : Promise.reject(error),
+    );
+    if (helperImage !== info.Image && !previousImage?.Config) {
+      console.warn("The previous image is gone and its defaults are unknown; the replacement keeps the container's command and settings");
+    }
     const env = [`${this.timeoutVariable}=${timeout / 1000}`];
     // The helper needs the old image's defaults to tell them from the user's
     // settings; hand them over in case it cannot inspect that image either.

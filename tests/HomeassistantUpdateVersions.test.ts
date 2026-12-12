@@ -5,6 +5,7 @@ jest.mock("../src/index", () => ({
 import HomeassistantService from "../src/services/HomeassistantService";
 import DockerService from "../src/services/DockerService";
 import TopicService from "../src/services/TopicService";
+import SelfUpdateService from "../src/services/SelfUpdateService";
 
 const CURRENT = "aaaaaaaaaaaa1111111111111111111111111111111111111111111111111111";
 const NEW = "bbbbbbbbbbbb2222222222222222222222222222222222222222222222222222";
@@ -83,6 +84,30 @@ describe("HomeassistantService.publishImageUpdateMessage", () => {
     expect(payload.installed_version).toBe("1.2.3");
     expect(payload.latest_version).toBe("1.3.0");
     expect(lookup).toHaveBeenCalledWith("nginx", "latest", NEW, { os: "linux", architecture: "arm64", variant: "v8" });
+  });
+
+  test("keeps checking MqDockerUp itself when its running image is gone after a rolled-back self-update", async () => {
+    setup("2.3.2", "2.4.0");
+    jest.spyOn(SelfUpdateService, "isSelf").mockReturnValue(true);
+    (DockerService.getImageInfo as jest.Mock).mockRejectedValue({ statusCode: 404, message: "no such image" });
+    const self: any = { Id: "self", Name: "/mqdockerup", Image: "sha256:old", Config: { Image: "micrib/mqdockerup:latest", Labels: { "org.opencontainers.image.version": "2.3.2" } } };
+    const client = { publish: jest.fn() };
+
+    await HomeassistantService.publishImageUpdateMessage(self, client);
+
+    const payload = publishedPayload(client);
+    expect(payload.installed_version).toBe("2.3.2");
+    expect(payload.latest_version).toBe("2.4.0");
+  });
+
+  test("skips a container whose image cannot be inspected", async () => {
+    setup("1.2.3", "1.3.0");
+    (DockerService.getImageInfo as jest.Mock).mockRejectedValue({ statusCode: 404, message: "no such image" });
+    const client = { publish: jest.fn() };
+
+    await HomeassistantService.publishImageUpdateMessage(container, client);
+
+    expect(client.publish).not.toHaveBeenCalled();
   });
 
   test("defaults the platform to linux/amd64", async () => {

@@ -586,9 +586,10 @@ export default class DockerService {
                         .getImage(oldImageId)
                         .remove({ force: true }, (err, data) => {
                           if (err) {
-                            // Ignore 409 conflict errors - image is still in use by another container
-                            if (err.statusCode === 409) {
-                              logger.debug("Old image still in use by other containers, skipping removal");
+                            // 409: still in use by another container. 404: already gone,
+                            // e.g. the containerd image store dropped it when the pull moved the tag.
+                            if (err.statusCode === 409 || err.statusCode === 404) {
+                              logger.debug(`Old image not removed (${err.statusCode === 409 ? "still in use by other containers" : "already gone"})`);
                             } else {
                               logger.error("Error removing old image: " + err);
                             }

@@ -195,7 +195,7 @@ describe("SelfUpdateService", () => {
       const config = docker.createContainer.mock.calls[0][0];
       expect(config.Image).toBe(imageId);
       const handedOver = config.Env.find((value: string) => value.startsWith(`${SelfUpdateService.previousImageVariable}=`));
-      expect(JSON.parse(Buffer.from(handedOver.split("=", 2)[1], "base64").toString())).toEqual({Config: previous.Config});
+      expect(JSON.parse(Buffer.from(handedOver.slice(handedOver.indexOf("=") + 1), "base64").toString())).toEqual({Config: previous.Config});
     });
 
     test("replace() uses the handed-over defaults when it cannot inspect the old image", async () => {
