@@ -10,6 +10,7 @@ module.exports = {
       module: { type: 'commonjs' }
     }]
   },
+  setupFiles: ['<rootDir>/tests/setup/blockNetwork.ts'],
   testPathIgnorePatterns: [
     "/node_modules/",
     "/dist/"

@@ -1,3 +1,8 @@
+// Map stack traces to the TypeScript sources (dist/ ships .js.map files), also
+// when started without --enable-source-maps. Node only applies source maps to
+// modules loaded afterwards, so this stays above the imports.
+process.setSourceMapsEnabled(true);
+
 import * as mqtt from "mqtt";
 import ConfigService from "./services/ConfigService";
 import DockerService from "./services/DockerService";
@@ -8,9 +13,7 @@ import TimeService from "./services/TimeService";
 import logger from "./services/LoggerService"
 import MqttTlsService, { MqttTlsOptions } from "./services/MqttTlsService";
 import SelfUpdateService from "./services/SelfUpdateService";
-const _ = require('lodash');
-
-require('source-map-support').install();
+import { debounce } from "./utils/debounce";
 
 const config = ConfigService.getConfig();
 const baseTopic: string = config.mqtt.topic;
@@ -345,7 +348,7 @@ const eventMap: Record<string, string> = {
 const pendingContainerIds = new Set<string>();
 const renamedContainerIds = new Set<string>();
 
-const flushPendingContainerRefreshes = _.debounce(async () => {
+const flushPendingContainerRefreshes = debounce(async () => {
   const containerIds = [...pendingContainerIds];
   pendingContainerIds.clear();
 

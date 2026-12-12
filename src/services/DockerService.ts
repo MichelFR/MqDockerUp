@@ -7,7 +7,7 @@ import logger from "./LoggerService";
 import IgnoreService from "./IgnoreService";
 import HomeassistantService from "./HomeassistantService";
 import DatabaseService from "./DatabaseService";
-import axios, { AxiosInstance } from 'axios';
+import { httpGet } from './HttpClient';
 import {mqttClient} from "../index";
 import PullProgressService from "./PullProgressService";
 import SelfUpdateService from "./SelfUpdateService";
@@ -262,8 +262,8 @@ export default class DockerService {
     }
 
     const dockerHubUrl = `https://hub.docker.com/v2/repositories/${imageName}`;
-    const response = await axios.get(dockerHubUrl).catch((error) => {
-      if (error.response?.status === 404) {
+    const response = await httpGet(dockerHubUrl).catch((error) => {
+      if (error?.status === 404) {
         logger.info(`Repository not found: ${imageName}`);
       } else {
         logger.error("Error accessing Docker Hub API:", error);
