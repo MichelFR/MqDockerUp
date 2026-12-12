@@ -6,7 +6,8 @@ jest.mock("../src/services/DatabaseService", () => ({
   __esModule: true, default: { deleteContainer: jest.fn() },
 }));
 jest.mock("../src/services/LoggerService", () => ({
-  __esModule: true, default: { info: jest.fn(), debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
+  // Warnings and errors go to the CI log so a failed real update explains itself.
+  __esModule: true, default: { info: jest.fn(), debug: jest.fn(), warn: jest.fn((...args) => console.warn(...args)), error: jest.fn((...args) => console.error(...args)) },
 }));
 jest.mock("../src/services/HomeassistantService", () => ({
   __esModule: true, default: {
