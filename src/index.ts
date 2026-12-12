@@ -1,6 +1,8 @@
 // Map stack traces to the TypeScript sources (dist/ ships .js.map files), also
 // when started without --enable-source-maps. Node only applies source maps to
-// modules loaded afterwards, so this stays above the imports.
+// modules loaded afterwards, so this stays above the imports. It cannot map this
+// file itself, which is already loaded: `npm start` and the image CMD also pass
+// --enable-source-maps for that, and this call covers other ways of starting it.
 process.setSourceMapsEnabled(true);
 
 import * as mqtt from "mqtt";

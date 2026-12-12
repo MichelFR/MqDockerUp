@@ -1,6 +1,8 @@
 # Build stage: compiles TypeScript to dist/ with the dev dependencies, which
 # never reach the final image. The output is plain JavaScript, so this stage
-# runs on the build machine's platform instead of under emulation (BuildKit).
+# runs on the build machine's platform instead of under emulation.
+# BUILDPLATFORM is set by BuildKit (buildx, docker compose and the default
+# builder of current Docker); the legacy builder (DOCKER_BUILDKIT=0) is not supported.
 FROM --platform=$BUILDPLATFORM node:26-alpine AS build
 
 WORKDIR /app

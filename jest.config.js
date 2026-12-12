@@ -14,5 +14,10 @@ module.exports = {
   testPathIgnorePatterns: [
     "/node_modules/",
     "/dist/"
+  ],
+  // Test helpers are not application code; keep coverage to src/.
+  coveragePathIgnorePatterns: [
+    "/node_modules/",
+    "/tests/"
   ]
 };
