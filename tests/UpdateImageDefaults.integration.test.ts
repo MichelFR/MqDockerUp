@@ -25,7 +25,8 @@ const describeDocker = process.env.MQDOCKERUP_DOCKER_TEST === "1" ? describe : d
 describeDocker("normal update with a real Docker daemon and registry", () => {
   const prefix = "mqdockerup-test-defaults";
   const registry = `${prefix}-registry`;
-  const image = "localhost:5000/mqdockerup-test/app:latest";
+  // The image name must not contain "mqdockerup", or it is treated as MqDockerUp itself.
+  const image = "localhost:5000/update-defaults-test/app:latest";
   const docker = DockerService.docker;
   let owns = false;
 
