@@ -56,6 +56,12 @@ describe('IgnoreService.ignoreUpdates', () => {
       expect(IgnoreService.ignoreContainer({Id: "old", Names: ["/renamed-old"], Labels: {}} as any)).toBe(true);
     } finally { delete process.env[SelfUpdateService.predecessorVariable]; }
   });
+  test("update backups never become their own device (#682)", () => {
+    expect(IgnoreService.ignoreContainer(makeContainerInfo(["/cloudflare_mqdockerup_old"]))).toBe(true);
+    expect(IgnoreService.ignoreContainer(makeContainerInfo(["/mqdockerup_mqdockerup_old_abcdef012345"]))).toBe(true);
+    expect(IgnoreService.ignoreContainer(makeContainerInfo(["/cloudflare"]))).toBe(false);
+    expect(IgnoreService.ignoreContainer(makeContainerInfo(["/cloudflare_mqdockerup_old_backup"]))).toBe(false);
+  });
   const cases: Array<[string, string, boolean]> = [
     ['mqdockerup:latest', '/mqdockerup', true],
     ['MqDockerUp:v1.22.1', '/MqDockerUp', true],
@@ -174,6 +180,12 @@ describe('IgnoreService.ignoreUpdates whitelist (MONITOR_UPDATES)', () => {
 describe('IgnoreService with a partially defined config', () => {
   beforeEach(() => {
     jest.resetModules();
+  });
+
+  // jest.doMock survives resetModules; without this, tests that run later
+  // (in random order) would load IgnoreService with this mocked config.
+  afterEach(() => {
+    jest.dontMock("../src/services/ConfigService");
   });
 
   // Loads IgnoreService with a mocked ConfigService so we can inject a config

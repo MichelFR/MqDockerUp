@@ -48,6 +48,36 @@ describe("SelfUpdateService", () => {
     expect(old.start).not.toHaveBeenCalled();
   });
 
+  test("keeps a fixed MAC on non-ipvlan endpoints (#683)", async () => {
+    info.Config.MacAddress = "02:42:ac:1c:00:99";
+    info.NetworkSettings.Networks.primary.MacAddress = "02:42:ac:1c:00:03";
+    info.NetworkSettings.Networks.secondary.MacAddress = "02:42:ac:1c:00:04";
+    network.inspect = jest.fn().mockResolvedValue({Driver: "bridge"});
+    docker.getNetwork.mockImplementation((name: string) => name === "secondary" ? {...network, inspect: jest.fn().mockResolvedValue({Driver: "ipvlan"})} : network);
+    await SelfUpdateService.replace(docker, id, imageId);
+    const config = docker.createContainer.mock.calls[0][0];
+    // The configured container-level MAC wins and stays for old daemons.
+    expect(config.NetworkingConfig.EndpointsConfig.primary.MacAddress).toBe("02:42:ac:1c:00:99");
+    expect(config.MacAddress).toBe("02:42:ac:1c:00:99");
+    expect(network.connect).toHaveBeenCalledWith({Container: "new", EndpointConfig: {Aliases: ["updater"], IPAMConfig: undefined, Links: undefined}});
+    expect(network.connect.mock.calls[0][0].EndpointConfig).not.toHaveProperty("MacAddress");
+  });
+
+  test.each([
+    ["keeps the container-level MAC", "02:00:00:00:00:09", "02:00:00:00:00:09"],
+    ["passes the endpoint MAC through the container-level one", undefined, "02:00:00:00:00:03"],
+  ])("on the default bridge, which is not sent as an endpoint, %s", async (_, legacyMac, expected) => {
+    info.HostConfig.NetworkMode = "bridge";
+    info.NetworkSettings.Networks = {bridge: {MacAddress: "02:00:00:00:00:03", IPAddress: "172.17.0.3", Aliases: []}};
+    if (legacyMac) info.Config.MacAddress = legacyMac;
+    else delete info.Config.MacAddress;
+    network.inspect = jest.fn().mockResolvedValue({Driver: "bridge"});
+    await SelfUpdateService.replace(docker, id, imageId);
+    const config = docker.createContainer.mock.calls[0][0];
+    expect(config.NetworkingConfig).toBeUndefined();
+    expect(config.MacAddress).toBe(expected);
+  });
+
   test("preserves anonymous Mounts sources and volumes alongside VolumesFrom", () => {
     info.HostConfig.VolumesFrom = ["donor:ro"];
     info.HostConfig.Mounts = [{Type: "volume", Target: "/anonymous", VolumeOptions: {NoCopy: true}}];

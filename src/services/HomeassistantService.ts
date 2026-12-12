@@ -118,7 +118,7 @@ export default class HomeassistantService {
     const { image, tag } = this.splitImage(container);
     const containerName = container.Name.substring(1);
     const deviceName = TopicService.getDeviceName(container);
-    const discoveryPrefix = config?.mqtt?.discoveryPrefix;
+    const discoveryPrefix = config?.mqtt?.discoveryPrefix || "homeassistant";
 
     const isNewContainer = !(await DatabaseService.containerExists(container.Id));
     if (isNewContainer) {
@@ -126,10 +126,17 @@ export default class HomeassistantService {
       await DatabaseService.addContainer(container.Id, containerName, image, tag);
     }
 
+    // Record every published topic that is not stored yet (not only for new
+    // containers), so removal can clear it even after the topic names changed.
+    const recordedTopics = new Set<string>(
+      isNewContainer ? [] : (await this.getStoredTopics(container.Id)).map(row => row.topic)
+    );
+
     const publishDiscovery = async (topic: string, payload: object) => {
       this.publishMessage(client, topic, payload, {retain: true});
-      if (isNewContainer) {
+      if (!recordedTopics.has(topic)) {
         await DatabaseService.addTopic(topic, container.Id);
+        recordedTopics.add(topic);
       }
     };
 
@@ -208,6 +215,24 @@ export default class HomeassistantService {
   }
 
   /**
+   * Reads the discovery topics stored for a container.
+   * @param containerId The container ID
+   * @returns The stored topic rows; empty if they could not be read
+   */
+  private static getStoredTopics(containerId: string): Promise<{ topic: string }[]> {
+    return new Promise((resolve) => {
+      DatabaseService.getTopics(containerId, (err: any, rows: any[]) => {
+        if (err) {
+          logger.error("Error getting topics: " + err);
+          resolve([]);
+          return;
+        }
+        resolve(rows ?? []);
+      });
+    });
+  }
+
+  /**
    * Removes a container that no longer exists from Home Assistant by clearing
    * every retained discovery topic recorded for it, then forgets it in the
    * database. Does nothing if the container is unknown.
@@ -220,16 +245,7 @@ export default class HomeassistantService {
       return false;
     }
 
-    const topics = await new Promise<any[]>((resolve) => {
-      DatabaseService.getTopics(containerId, (err: any, rows: any[]) => {
-        if (err) {
-          logger.error("Error getting topics for cleanup: " + err);
-          resolve([]);
-          return;
-        }
-        resolve(rows);
-      });
-    });
+    const topics = await this.getStoredTopics(containerId);
 
     for (const { topic } of topics) {
       this.publishMessage(client, topic, "", { retain: true, qos: 0 });
@@ -520,11 +536,16 @@ export default class HomeassistantService {
       tag, currentDigest, newDigest, installedLabel, latestLabel
     );
 
+    const releaseUrl = this.getReleaseUrl(sourceRepo);
     const updatePayload = {
       installed_version: installedVersion,
       latest_version: latestVersion,
       release_summary: "",
-      release_url: `${sourceRepo ? sourceRepo : "https://github.com/MichelFR/MqDockerUp"}/releases`,
+      // Home Assistant validates release_url with cv.url and drops a state
+      // message that fails (null or ""), so an unknown link is left out. HA
+      // only updates the attribute when the key is present: a link it already
+      // shows clears after a Home Assistant restart or MQTT integration reload.
+      ...(releaseUrl ? { release_url: releaseUrl } : {}),
       entity_picture: "https://raw.githubusercontent.com/MichelFR/MqDockerUp/refs/heads/main/assets/logo_200x200.png",
       title: `${image}:${tag}`,
       in_progress: false,
@@ -534,6 +555,28 @@ export default class HomeassistantService {
     if (!DockerService.updatingContainers.includes(container.Id)) {
       this.publishMessage(client, updateTopic, updatePayload, {retain: true});
     }
+  }
+
+  /**
+   * Builds the release notes link for a source repository: its releases page on
+   * GitHub and GitLab, the repository itself on other hosts.
+   * @param sourceRepo The source repository URL, if one was found
+   * @returns The link, or null when there is no (http) source repository
+   */
+  public static getReleaseUrl(sourceRepo: string | null | undefined): string | null {
+    if (!sourceRepo) return null;
+    const repo = sourceRepo.trim().replace(/\/+$/, "").replace(/\.git$/, "");
+    let host: string;
+    try {
+      const url = new URL(repo);
+      if (!["http:", "https:"].includes(url.protocol)) return null;
+      host = url.hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+    if (host === "github.com" || host === "www.github.com") return `${repo}/releases`;
+    if (host === "gitlab.com" || host === "www.gitlab.com") return `${repo}/-/releases`;
+    return repo;
   }
 
   /**

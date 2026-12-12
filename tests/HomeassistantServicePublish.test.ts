@@ -6,6 +6,8 @@ const mockDb = {
   containerExists: jest.fn(),
   getTopics: jest.fn(),
   deleteContainer: jest.fn(),
+  addContainer: jest.fn(),
+  addTopic: jest.fn(),
 };
 
 jest.mock("../src/services/DatabaseService", () => ({
@@ -119,5 +121,43 @@ describe("HomeassistantService.removeContainer", () => {
     expect(client.publish).not.toHaveBeenCalled();
     expect(mockDb.getTopics).not.toHaveBeenCalled();
     expect(mockDb.deleteContainer).not.toHaveBeenCalled();
+  });
+});
+
+describe("HomeassistantService.publishContainerDiscovery", () => {
+  const container: any = { Id: "c1", Name: "/web", Config: { Image: "nginx:latest", Labels: {} }, HostConfig: {} };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    HomeassistantService.resetPublishCache();
+  });
+
+  test("records discovery topics of a known container that are not stored yet", async () => {
+    mockDb.containerExists.mockResolvedValue(true);
+    mockDb.getTopics.mockImplementation((_id: string, cb: Function) =>
+      cb(null, [{ topic: "homeassistant/sensor/web/docker_id/config" }])
+    );
+    const client = makeClient();
+
+    await HomeassistantService.publishContainerDiscovery(client, container);
+
+    const published = client.publish.mock.calls.map((call: any[]) => call[0]);
+    expect(published.length).toBeGreaterThan(1);
+    expect(published.every((topic: string) => topic.startsWith("homeassistant/"))).toBe(true);
+    const recorded = mockDb.addTopic.mock.calls.map((call: any[]) => call[0]);
+    expect(recorded).not.toContain("homeassistant/sensor/web/docker_id/config");
+    expect(recorded.length).toBe(published.length - 1);
+    expect(mockDb.addContainer).not.toHaveBeenCalled();
+  });
+
+  test("records every topic of a new container once", async () => {
+    mockDb.containerExists.mockResolvedValue(false);
+    const client = makeClient();
+
+    await HomeassistantService.publishContainerDiscovery(client, container);
+
+    expect(mockDb.addContainer).toHaveBeenCalledWith("c1", "web", "nginx", "latest");
+    expect(mockDb.getTopics).not.toHaveBeenCalled();
+    expect(mockDb.addTopic).toHaveBeenCalledTimes(client.publish.mock.calls.length);
   });
 });

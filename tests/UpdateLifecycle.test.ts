@@ -17,6 +17,7 @@ import HomeassistantService from "../src/services/HomeassistantService";
 import PullProgressService from "../src/services/PullProgressService";
 import SelfUpdateService from "../src/services/SelfUpdateService";
 import ConfigService from "../src/services/ConfigService";
+import DatabaseService from "../src/services/DatabaseService";
 
 describe("DockerService update progress lifecycle", () => {
   const info = { Id: "old", Name: "/example", Image: "image-id", Config: { Image: "example:latest" }, HostConfig: {}, State: { Running: true } };
@@ -25,6 +26,7 @@ describe("DockerService update progress lifecycle", () => {
   let finish: (error: Error | null) => void;
   let progress: (event: any) => void;
   let pull: jest.Mock;
+  let backup: any;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -34,9 +36,11 @@ describe("DockerService update progress lifecycle", () => {
     old = { inspect: jest.fn().mockResolvedValue(info), stop: jest.fn(), rename: jest.fn(), remove: jest.fn(), start: jest.fn() };
     replacement = { id: "new", start: jest.fn(), remove: jest.fn(), inspect: jest.fn().mockResolvedValue({ ...info, Id: "new" }) };
     pull = jest.fn((image, callback) => callback(null, {}));
+    // No backup left behind by an earlier update unless a test adds one.
+    backup = { inspect: jest.fn().mockRejectedValue({ statusCode: 404 }), remove: jest.fn() };
     DockerService.docker = {
       info: jest.fn().mockResolvedValue({ OSType: "linux", Architecture: "amd64" }),
-      getContainer: jest.fn().mockReturnValue(old), pull,
+      getContainer: jest.fn((name: string) => name === "example_mqdockerup_old" || name === "stale-backup" ? backup : old), pull,
       createContainer: jest.fn().mockResolvedValue(replacement),
       getImage: jest.fn().mockReturnValue({ remove: jest.fn() }),
       modem: { followProgress: jest.fn((stream, callback, onProgress) => { finish = callback; progress = onProgress; }) },
@@ -196,5 +200,87 @@ describe("DockerService update progress lifecycle", () => {
     expect(HomeassistantService.publishAbortUpdateMessage).toHaveBeenCalledWith(info, {});
     expect(DockerService.updatingContainers).toEqual([]);
     if (failure === "start") expect(old.start).toHaveBeenCalledTimes(1);
+  });
+
+  test("a failed rename restarts the stopped container", async () => {
+    old.rename.mockRejectedValue(Object.assign(new Error("Conflict"), { statusCode: 409 }));
+    const { operation } = await begin();
+    finish(null);
+    await operation;
+    expect(old.stop).toHaveBeenCalledTimes(1);
+    expect(old.start).toHaveBeenCalledTimes(1);
+    expect(DockerService.docker.createContainer).not.toHaveBeenCalled();
+    expect(HomeassistantService.publishAbortUpdateMessage).toHaveBeenCalledWith(info, {});
+  });
+
+  test("a stopped leftover backup is removed before the update", async () => {
+    backup.inspect.mockResolvedValue({ Id: "stale-backup", State: { Running: false } });
+    const { operation } = await begin();
+    finish(null);
+    await operation;
+    expect(backup.remove).toHaveBeenCalledTimes(1);
+    expect(backup.remove.mock.invocationCallOrder[0]).toBeLessThan(old.stop.mock.invocationCallOrder[0]);
+    // Its rows go, its (shared, name-keyed) topics stay for the live container.
+    expect(DatabaseService.deleteContainer).toHaveBeenCalledWith("stale-backup");
+    expect(old.rename).toHaveBeenCalledWith({ name: "example_mqdockerup_old" });
+    expect(replacement.start).toHaveBeenCalledTimes(1);
+    expect(HomeassistantService.publishAbortUpdateMessage).not.toHaveBeenCalled();
+  });
+
+  test("refuses to update a container that is itself a leftover backup", async () => {
+    old.inspect.mockResolvedValue({ ...info, Name: "/example_mqdockerup_old" });
+    await DockerService.updateContainer("old");
+    expect(pull).not.toHaveBeenCalled();
+    expect(old.stop).not.toHaveBeenCalled();
+    expect(old.rename).not.toHaveBeenCalled();
+    expect(DockerService.docker.createContainer).not.toHaveBeenCalled();
+    expect(DockerService.updatingContainers).toEqual([]);
+  });
+
+  test("a running container under the backup name aborts before stopping", async () => {
+    backup.inspect.mockResolvedValue({ Id: "stale-backup", State: { Running: true } });
+    const { operation } = await begin();
+    finish(null);
+    await operation;
+    expect(backup.remove).not.toHaveBeenCalled();
+    expect(old.stop).not.toHaveBeenCalled();
+    expect(old.rename).not.toHaveBeenCalled();
+    expect(HomeassistantService.publishAbortUpdateMessage).toHaveBeenCalledWith(info, {});
+    expect(DockerService.updatingContainers).toEqual([]);
+  });
+
+  test.each([
+    ["differs from", "02:42:ac:11:00:99", "02:00:00:00:00:02"],
+    ["equals", "02:00:00:00:00:02", "02:00:00:00:00:02"],
+  ])("keeps the container-level MAC when it %s the endpoint MAC", async (_, legacyMac, endpointMac) => {
+    old.inspect.mockResolvedValue({
+      ...info, Config: { ...info.Config, MacAddress: legacyMac },
+      HostConfig: { NetworkMode: "lan" },
+      NetworkSettings: { Networks: { lan: { MacAddress: endpointMac, IPAddress: "192.168.1.10", Aliases: [] } } },
+    });
+    (DockerService.docker as any).getNetwork = jest.fn().mockReturnValue({ inspect: jest.fn().mockResolvedValue({ Driver: "macvlan" }) });
+    const { operation } = await begin();
+    finish(null);
+    await operation;
+    const config = (DockerService.docker.createContainer as jest.Mock).mock.calls[0][0];
+    // The daemon rejects differing values; the configured one wins.
+    expect(config.NetworkingConfig.EndpointsConfig.lan.MacAddress).toBe(legacyMac);
+    expect(config.MacAddress).toBe(legacyMac);
+  });
+
+  test("keeps the container-level MAC for daemons below API 1.44 and pins no automatic MAC", async () => {
+    // Old daemons report the MAC in use on the endpoint, derived from the IP.
+    old.inspect.mockResolvedValue({
+      ...info, Config: { ...info.Config, MacAddress: "02:00:00:00:00:07" },
+      HostConfig: { NetworkMode: "bridge" },
+      NetworkSettings: { Networks: { bridge: { MacAddress: "02:42:ac:11:00:05", IPAddress: "172.17.0.5", Aliases: [] } } },
+    });
+    (DockerService.docker as any).getNetwork = jest.fn().mockReturnValue({ inspect: jest.fn().mockResolvedValue({ Driver: "bridge" }) });
+    const { operation } = await begin();
+    finish(null);
+    await operation;
+    const config = (DockerService.docker.createContainer as jest.Mock).mock.calls[0][0];
+    expect(config.NetworkingConfig.EndpointsConfig.bridge).not.toHaveProperty("MacAddress");
+    expect(config.MacAddress).toBe("02:00:00:00:00:07");
   });
 });

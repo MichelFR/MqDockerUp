@@ -23,6 +23,11 @@ export default class IgnoreService {
       container.Id === (SelfUpdateService.predecessorContainerId || process.env[SelfUpdateService.predecessorVariable]) && !!container.Id) {
       return true;
     }
+    // The backup MqDockerUp keeps while replacing a container (or one left
+    // behind by an interrupted update) must never show up as its own device.
+    if (container.Names?.some(name => IgnoreService.isUpdateBackupName(name))) {
+      return true;
+    }
     // Ignore every container.
     if (config?.ignore?.containers === "*") {
       return true;
@@ -49,6 +54,16 @@ export default class IgnoreService {
     }
 
     return false;
+  }
+
+  /**
+   * Whether a container name is the backup name MqDockerUp gives a container it
+   * is replacing (`<name>_mqdockerup_old`, or `<name>_mqdockerup_old_<id12>`
+   * during a self-update).
+   * @param name The container name, with or without a leading "/".
+   */
+  public static isUpdateBackupName(name: string): boolean {
+    return /_mqdockerup_old(_[0-9a-f]{12})?$/.test(name);
   }
 
   /**
