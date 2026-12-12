@@ -1,4 +1,6 @@
-jest.unmock("axios");
+// Real registry requests: undo tests/setup/blockNetwork.ts for this opt-in suite.
+const unmockedFetch = (globalThis as typeof globalThis & { __unmockedFetch?: typeof fetch }).__unmockedFetch;
+if (unmockedFetch) globalThis.fetch = unmockedFetch;
 jest.mock("../src/index", () => ({ mqttClient: {} }));
 jest.mock("../src/services/DatabaseService", () => ({
   __esModule: true, default: { deleteContainer: jest.fn() },

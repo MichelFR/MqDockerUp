@@ -1,9 +1,3 @@
-const mockGet = jest.fn();
-
-jest.mock("axios", () => ({
-  create: jest.fn(() => ({ get: mockGet, defaults: { headers: {} } })),
-}));
-
 jest.mock("../src/services/ConfigService", () => ({
   __esModule: true,
   default: {
@@ -15,6 +9,7 @@ jest.mock("../src/services/ConfigService", () => ({
 
 import { GithubAdapter } from "../src/registry-factory/GithubAdapter";
 import { ImageRegistryAdapter } from "../src/registry-factory/ImageRegistryAdapter";
+import { FetchMock, emptyResponse, fetchCalls, jsonResponse, mockFetch, routeFetch } from "./helpers/fetchMock";
 
 describe('GithubAdapter', () => {
   test('canHandleImage should return true for ghcr images', () => {
@@ -58,43 +53,53 @@ describe('GithubAdapter', () => {
   describe('getVersionLabel', () => {
     const repoPath = 'user/image';
 
+    let fetchMock: FetchMock;
+
     function mockRegistryFlow(version: string | null) {
-      mockGet.mockImplementation((url: string) => {
+      routeFetch(fetchMock, (url) => {
         if (url === `https://ghcr.io/v2/${repoPath}/manifests/sha256:indexdigest`) {
-          return Promise.resolve({ data: {
+          return jsonResponse({
             mediaType: 'application/vnd.oci.image.index.v1+json',
             manifests: [
               { digest: 'sha256:amd64manifest', platform: { os: 'linux', architecture: 'amd64' } },
             ],
-          } });
+          });
         }
         if (url === `https://ghcr.io/v2/${repoPath}/manifests/sha256:amd64manifest`) {
-          return Promise.resolve({ data: { config: { digest: 'sha256:configdigest' } } });
+          return jsonResponse({ config: { digest: 'sha256:configdigest' } });
         }
         if (url === `https://ghcr.io/v2/${repoPath}/blobs/sha256:configdigest`) {
           const labels = version ? { "org.opencontainers.image.version": version } : {};
-          return Promise.resolve({ data: { config: { Labels: labels } } });
+          return jsonResponse({ config: { Labels: labels } });
         }
-        return Promise.reject(new Error(`Unexpected URL: ${url}`));
+        throw new Error(`Unexpected URL: ${url}`);
       });
     }
 
     beforeEach(() => {
-      mockGet.mockReset();
+      fetchMock = mockFetch();
       ImageRegistryAdapter.VersionLabelCache.clear();
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
     });
 
     it('resolves the version label from the registry config blob', async () => {
       mockRegistryFlow('2.15.3');
+      const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
 
       const adapter = new GithubAdapter('ghcr.io/user/image', 'latest');
       const result = await adapter.getVersionLabel('indexdigest');
 
       expect(result).toBe('2.15.3');
-      expect(mockGet).toHaveBeenCalledWith(
-        `https://ghcr.io/v2/${repoPath}/manifests/sha256:indexdigest`,
-        expect.objectContaining({ timeout: 10000 })
-      );
+      const calls = fetchCalls(fetchMock);
+      const manifestCall = calls.find((call) => call.url === `https://ghcr.io/v2/${repoPath}/manifests/sha256:indexdigest`);
+      expect(manifestCall?.init.signal).toBeInstanceOf(AbortSignal);
+      expect(timeoutSpy).toHaveBeenCalledTimes(calls.length);
+      expect(timeoutSpy.mock.calls.every(([ms]) => ms === 10000)).toBe(true);
+      // The configured token is sent base64-encoded, as GHCR expects
+      expect(manifestCall?.headers.authorization).toBe(`Bearer ${Buffer.from('test-token').toString('base64')}`);
     });
 
     it('returns null when the config blob has no version label', async () => {
@@ -104,6 +109,32 @@ describe('GithubAdapter', () => {
       const result = await adapter.getVersionLabel('indexdigest');
 
       expect(result).toBeNull();
+    });
+  });
+
+  describe('checkForNewDigest', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('reads the digest header of the tag manifest with the OCI index Accept header', async () => {
+      const fetchMock = mockFetch();
+      routeFetch(fetchMock, () => emptyResponse(200, { 'Docker-Content-Digest': 'sha256:abc123' }));
+
+      const adapter = new GithubAdapter('ghcr.io/user/image', 'latest');
+      await expect(adapter.checkForNewDigest()).resolves.toEqual({ newDigest: 'abc123' });
+
+      const [call] = fetchCalls(fetchMock);
+      expect(call.url).toBe('https://ghcr.io/v2/user/image/manifests/latest');
+      expect(call.headers.accept).toBe('application/vnd.oci.image.index.v1+json');
+    });
+
+    it('rejects with the HTTP status for a non-2xx response', async () => {
+      const fetchMock = mockFetch();
+      routeFetch(fetchMock, () => emptyResponse(404));
+
+      const adapter = new GithubAdapter('ghcr.io/user/image', 'latest');
+      await expect(adapter.checkForNewDigest()).rejects.toMatchObject({ status: 404, response: { status: 404 } });
     });
   });
 });

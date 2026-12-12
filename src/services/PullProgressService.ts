@@ -1,4 +1,4 @@
-import axios from "axios";
+import { httpGet } from "./HttpClient";
 
 export default class PullProgressService {
   public static async getLayerSizes(image: string, os: string, architecture: string): Promise<Record<string, number> | null> {
@@ -14,12 +14,11 @@ export default class PullProgressService {
       if (registry === "docker.io" && !repository.includes("/")) repository = `library/${repository}`;
       const host = registry === "docker.io" ? "registry-1.docker.io" : registry;
       const options = { headers: {
-        Authorization: "",
         Accept: "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
-      }, timeout: 10000, maxRedirects: 0, validateStatus: (status: number) => status === 200 || status === 401 };
+      } as Record<string, string>, timeout: 10000, redirect: "manual" as const, validateStatus: (status: number) => status === 200 || status === 401 };
       const getManifest = async (reference: string) => {
         const url = `https://${host}/v2/${repository}/manifests/${reference}`;
-        let response = await axios.get(url, options);
+        let response = await httpGet(url, options);
         if (response.status === 401) {
           const challenge = response.headers["www-authenticate"];
           if (typeof challenge !== "string" || !/^Bearer\s/i.test(challenge)) throw new Error("Unsupported registry authentication");
@@ -29,14 +28,14 @@ export default class PullProgressService {
           }
           const realm = new URL(params.realm);
           if (realm.protocol !== "https:" || realm.username || realm.password) throw new Error("Unsafe token endpoint");
-          const token = await axios.get(realm.href, {
+          const token = await httpGet(realm.href, {
             params: { service: params.service, scope: `repository:${repository}:pull` },
-            timeout: 10000, maxRedirects: 0,
+            timeout: 10000, redirect: "manual",
           });
           const bearer = token.data.token || token.data.access_token;
           if (typeof bearer !== "string" || !bearer) throw new Error("Registry token unavailable");
           options.headers.Authorization = `Bearer ${bearer}`;
-          response = await axios.get(url, options);
+          response = await httpGet(url, options);
         }
         if (response.status !== 200) throw new Error("Manifest unavailable");
         return response.data;

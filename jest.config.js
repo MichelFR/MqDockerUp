@@ -10,8 +10,14 @@ module.exports = {
       module: { type: 'commonjs' }
     }]
   },
+  setupFiles: ['<rootDir>/tests/setup/blockNetwork.ts'],
   testPathIgnorePatterns: [
     "/node_modules/",
     "/dist/"
+  ],
+  // Test helpers are not application code; keep coverage to src/.
+  coveragePathIgnorePatterns: [
+    "/node_modules/",
+    "/tests/"
   ]
 };

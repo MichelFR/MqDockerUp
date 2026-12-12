@@ -1,12 +1,7 @@
-const mockGet = jest.fn();
-
-jest.mock("axios", () => ({
-  create: jest.fn(() => ({ get: mockGet })),
-}));
-
 import { DockerhubAdapter } from "../src/registry-factory/DockerhubAdapter";
 import { ImageRegistryAdapter } from "../src/registry-factory/ImageRegistryAdapter";
 import logger from "../src/services/LoggerService";
+import { FetchMock, fetchCalls, jsonResponse, mockFetch, routeFetch, textResponse } from "./helpers/fetchMock";
 
 const REGISTRY = 'https://registry-1.docker.io/v2/library/nginx';
 const TOKEN_URL = 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/nginx:pull';
@@ -22,21 +17,23 @@ const INDEX = {
   ],
 };
 
+let fetchMock: FetchMock;
+
 /** Each platform manifest points at a config blob whose version label names the platform. */
 function mockRegistry(manifests: Record<string, any>) {
-  mockGet.mockImplementation((url: string) => {
+  routeFetch(fetchMock, (url) => {
     if (url === TOKEN_URL) {
-      return Promise.resolve({ data: { token: 'test-token' } });
+      return jsonResponse({ token: 'test-token' });
     }
     const manifestMatch = url.match(/\/manifests\/(.+)$/);
     if (manifestMatch && manifests[manifestMatch[1]]) {
-      return Promise.resolve({ data: manifests[manifestMatch[1]] });
+      return jsonResponse(manifests[manifestMatch[1]]);
     }
     const blobMatch = url.match(/\/blobs\/sha256:config-(.+)$/);
     if (blobMatch) {
-      return Promise.resolve({ data: { config: { Labels: { "org.opencontainers.image.version": `1.0.0-${blobMatch[1]}` } } } });
+      return jsonResponse({ config: { Labels: { "org.opencontainers.image.version": `1.0.0-${blobMatch[1]}` } } });
     }
-    return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    throw new Error(`Unexpected URL: ${url}`);
   });
 }
 
@@ -53,16 +50,20 @@ const MULTI_ARCH = {
 };
 
 function manifestRequests(): string[] {
-  return mockGet.mock.calls.map((call) => call[0]).filter((url: string) => url.includes('/manifests/'));
+  return fetchCalls(fetchMock).map((call) => call.url).filter((url) => url.includes('/manifests/'));
 }
 
 describe('ImageRegistryAdapter.getVersionLabel', () => {
   let adapter: DockerhubAdapter;
 
   beforeEach(() => {
-    mockGet.mockReset();
+    fetchMock = mockFetch();
     ImageRegistryAdapter.VersionLabelCache.clear();
     adapter = new DockerhubAdapter('nginx', 'latest');
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   describe('multi-arch index selection', () => {
@@ -71,7 +72,7 @@ describe('ImageRegistryAdapter.getVersionLabel', () => {
 
       await expect(adapter.getVersionLabel('index')).resolves.toBe('1.0.0-amd64');
       expect(manifestRequests()).toEqual([`${REGISTRY}/manifests/sha256:index`, `${REGISTRY}/manifests/sha256:amd64`]);
-      expect(mockGet).toHaveBeenCalledWith(`${REGISTRY}/blobs/sha256:config-amd64`, expect.anything());
+      expect(fetchCalls(fetchMock).map((call) => call.url)).toContain(`${REGISTRY}/blobs/sha256:config-amd64`);
     });
 
     it('picks the entry matching the local architecture and variant', async () => {
@@ -94,21 +95,24 @@ describe('ImageRegistryAdapter.getVersionLabel', () => {
       mockRegistry(MULTI_ARCH);
 
       await expect(adapter.getVersionLabel('index', { os: 'windows', architecture: 'amd64' })).resolves.toBeNull();
-      expect(mockGet.mock.calls.some((call) => call[0].includes('/blobs/'))).toBe(false);
+      expect(fetchCalls(fetchMock).some((call) => call.url.includes('/blobs/'))).toBe(false);
     });
 
     it('accepts index, manifest list and single manifest media types', async () => {
       mockRegistry(MULTI_ARCH);
+      const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
 
       await adapter.getVersionLabel('index');
 
-      const manifestCall = mockGet.mock.calls.find((call) => call[0] === `${REGISTRY}/manifests/sha256:index`);
-      const accept: string = manifestCall[1].headers.Accept;
+      const manifestCall = fetchCalls(fetchMock).find((call) => call.url === `${REGISTRY}/manifests/sha256:index`)!;
+      const accept: string = manifestCall.headers.accept;
       expect(accept).toContain('application/vnd.oci.image.index.v1+json');
       expect(accept).toContain('application/vnd.docker.distribution.manifest.list.v2+json');
       expect(accept).toContain('application/vnd.oci.image.manifest.v1+json');
       expect(accept).toContain('application/vnd.docker.distribution.manifest.v2+json');
-      expect(manifestCall[1].timeout).toBe(10000);
+      expect(manifestCall.init.signal).toBeInstanceOf(AbortSignal);
+      expect(timeoutSpy).toHaveBeenCalledTimes(fetchMock.mock.calls.length);
+      expect(timeoutSpy.mock.calls.every(([ms]) => ms === 10000)).toBe(true);
     });
   });
 
@@ -120,10 +124,11 @@ describe('ImageRegistryAdapter.getVersionLabel', () => {
   });
 
   it('parses config blobs returned as text', async () => {
-    mockGet.mockImplementation((url: string) => {
-      if (url === TOKEN_URL) return Promise.resolve({ data: { token: 't' } });
-      if (url.endsWith('/manifests/sha256:single')) return Promise.resolve({ data: platformManifest('x') });
-      return Promise.resolve({ data: JSON.stringify({ config: { Labels: { "org.opencontainers.image.version": "3.1.4" } } }) });
+    routeFetch(fetchMock, (url) => {
+      if (url === TOKEN_URL) return jsonResponse({ token: 't' });
+      if (url.endsWith('/manifests/sha256:single')) return jsonResponse(platformManifest('x'));
+      // Registries serve blobs as application/octet-stream
+      return textResponse(JSON.stringify({ config: { Labels: { "org.opencontainers.image.version": "3.1.4" } } }), { headers: { 'content-type': 'application/octet-stream' } });
     });
 
     await expect(adapter.getVersionLabel('single')).resolves.toBe('3.1.4');
@@ -134,12 +139,12 @@ describe('ImageRegistryAdapter.getVersionLabel', () => {
       mockRegistry(MULTI_ARCH);
 
       await expect(adapter.getVersionLabel('index')).resolves.toBe('1.0.0-amd64');
-      const callsAfterFirstLookup = mockGet.mock.calls.length;
+      const callsAfterFirstLookup = fetchMock.mock.calls.length;
 
       const otherAdapter = new DockerhubAdapter('nginx', 'latest');
       await expect(otherAdapter.getVersionLabel('sha256:index')).resolves.toBe('1.0.0-amd64');
 
-      expect(mockGet).toHaveBeenCalledTimes(callsAfterFirstLookup);
+      expect(fetchMock).toHaveBeenCalledTimes(callsAfterFirstLookup);
     });
 
     it('shares a lookup that is still in flight', async () => {
@@ -162,20 +167,32 @@ describe('ImageRegistryAdapter.getVersionLabel', () => {
 
     it('caches failed lookups and logs them at debug level', async () => {
       const debugSpy = jest.spyOn(logger, 'debug').mockImplementation(() => logger);
-      mockGet.mockRejectedValue(new Error('timeout of 10000ms exceeded'));
+      fetchMock.mockRejectedValue(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
 
       await expect(adapter.getVersionLabel('index')).resolves.toBeNull();
       await expect(adapter.getVersionLabel('index')).resolves.toBeNull();
 
-      expect(mockGet).toHaveBeenCalledTimes(1);
-      expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('timeout of 10000ms exceeded'));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('aborted due to timeout'));
+      debugSpy.mockRestore();
+    });
+
+    it('caches lookups that fail with an HTTP error status', async () => {
+      const debugSpy = jest.spyOn(logger, 'debug').mockImplementation(() => logger);
+      routeFetch(fetchMock, () => jsonResponse({ errors: [{ code: 'UNAUTHORIZED' }] }, { status: 401 }));
+
+      await expect(adapter.getVersionLabel('index')).resolves.toBeNull();
+      await expect(adapter.getVersionLabel('index')).resolves.toBeNull();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('Request failed with status code 401'));
       debugSpy.mockRestore();
     });
   });
 
   it('returns null without requests for an empty digest', async () => {
     await expect(adapter.getVersionLabel('')).resolves.toBeNull();
-    expect(mockGet).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

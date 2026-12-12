@@ -1,3 +1,6 @@
+// See index.ts: enabled before the imports so their stack traces are mapped too.
+process.setSourceMapsEnabled(true);
+
 import Docker from "dockerode";
 import SelfUpdateService from "./services/SelfUpdateService";
 

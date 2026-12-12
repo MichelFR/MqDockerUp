@@ -1,14 +1,6 @@
-const mockGet = jest.fn();
-
-// Lazy wrappers: @swc/jest hoists imports above `mockGet`, so the factory
-// must not read it while the mocked module is first loaded.
-jest.mock("axios", () => ({
-  create: jest.fn(() => ({ get: (...args: unknown[]) => mockGet(...args) })),
-  get: (...args: unknown[]) => mockGet(...args),
-}));
-
 import { LscrAdapter } from "../src/registry-factory/LscrAdapter";
 import { ImageRegistryAdapter } from "../src/registry-factory/ImageRegistryAdapter";
+import { FetchMock, fetchCalls, jsonResponse, mockFetch, routeFetch } from "./helpers/fetchMock";
 
 describe('LscrAdapter', () => {
   test('canHandleImage should return true for lscr images', () => {
@@ -52,50 +44,56 @@ describe('LscrAdapter', () => {
   describe('getVersionLabel', () => {
     const repoPath = 'lscr-test/backend';
 
+    let fetchMock: FetchMock;
+
     function mockRegistryFlow(version: string | null) {
-      mockGet.mockImplementation((url: string) => {
+      routeFetch(fetchMock, (url) => {
         if (url === `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repoPath}:pull`) {
-          return Promise.resolve({ data: { token: 'test-token' } });
+          return jsonResponse({ token: 'test-token' });
         }
         if (url === `https://registry-1.docker.io/v2/${repoPath}/manifests/sha256:indexdigest`) {
-          return Promise.resolve({ data: {
+          return jsonResponse({
             mediaType: 'application/vnd.oci.image.index.v1+json',
             manifests: [
               { digest: 'sha256:amd64manifest', platform: { os: 'linux', architecture: 'amd64' } },
             ],
-          } });
+          });
         }
         if (url === `https://registry-1.docker.io/v2/${repoPath}/manifests/sha256:amd64manifest`) {
-          return Promise.resolve({ data: { config: { digest: 'sha256:configdigest' } } });
+          return jsonResponse({ config: { digest: 'sha256:configdigest' } });
         }
         if (url === `https://registry-1.docker.io/v2/${repoPath}/blobs/sha256:configdigest`) {
           const labels = version ? { "org.opencontainers.image.version": version } : {};
-          return Promise.resolve({ data: { config: { Labels: labels } } });
+          return jsonResponse({ config: { Labels: labels } });
         }
-        return Promise.reject(new Error(`Unexpected URL: ${url}`));
+        throw new Error(`Unexpected URL: ${url}`);
       });
     }
 
     beforeEach(() => {
-      mockGet.mockReset();
+      fetchMock = mockFetch();
       ImageRegistryAdapter.VersionLabelCache.clear();
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
     });
 
     it('resolves the version label from the registry config blob', async () => {
       mockRegistryFlow('2.15.3');
+      const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
 
       const adapter = new LscrAdapter(`lscr.io/${repoPath}`, 'latest');
       const result = await adapter.getVersionLabel('indexdigest');
 
       expect(result).toBe('2.15.3');
-      expect(mockGet).toHaveBeenCalledWith(
-        `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repoPath}:pull`,
-        expect.objectContaining({ timeout: 10000 })
-      );
-      expect(mockGet).toHaveBeenCalledWith(
-        `https://registry-1.docker.io/v2/${repoPath}/manifests/sha256:indexdigest`,
-        expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer test-token' }) })
-      );
+      const calls = fetchCalls(fetchMock);
+      const tokenCall = calls.find((call) => call.url === `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repoPath}:pull`);
+      expect(tokenCall?.init.signal).toBeInstanceOf(AbortSignal);
+      expect(timeoutSpy).toHaveBeenCalledTimes(calls.length);
+      expect(timeoutSpy.mock.calls.every(([ms]) => ms === 10000)).toBe(true);
+      const manifestCall = calls.find((call) => call.url === `https://registry-1.docker.io/v2/${repoPath}/manifests/sha256:indexdigest`);
+      expect(manifestCall?.headers.authorization).toBe('Bearer test-token');
     });
 
     it('returns null when the config blob has no version label', async () => {
@@ -106,5 +104,26 @@ describe('LscrAdapter', () => {
 
       expect(result).toBeNull();
     });
+  });
+});
+
+describe('LscrAdapter.checkForNewDigest (through fetch)', () => {
+  let fetchMock: FetchMock;
+  beforeEach(() => { fetchMock = mockFetch(); });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('returns the digest of the first result when it has images', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ results: [{ digest: 'sha256:def456', images: [{ architecture: 'arm64' }] }] }));
+    await expect(new LscrAdapter('lscr.io/linuxserver/sonarr').checkForNewDigest()).resolves.toEqual({ newDigest: 'def456' });
+  });
+
+  it('returns a null digest when the result lists no images', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ results: [{ digest: 'sha256:def456', images: [] }] }));
+    await expect(new LscrAdapter('lscr.io/linuxserver/sonarr').checkForNewDigest()).resolves.toEqual({ newDigest: null });
+  });
+
+  it('rejects with the HTTP status when the lookup fails', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({}, { status: 503 }));
+    await expect(new LscrAdapter('lscr.io/linuxserver/sonarr').checkForNewDigest()).rejects.toMatchObject({ status: 503 });
   });
 });

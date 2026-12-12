@@ -1,4 +1,4 @@
-import axios, { AxiosInstance } from 'axios';
+import { HttpClient } from "../services/HttpClient";
 import logger from "../services/LoggerService";
 
 /** Platform of the local image, used to pick the matching entry of a multi-arch index. */
@@ -49,7 +49,7 @@ export abstract class ImageRegistryAdapter {
      */
     public static VersionLabelCache = new Map<string, Promise<string | null>>();
 
-    protected http: AxiosInstance;
+    protected http: HttpClient;
     protected image: string;
     protected oldDigest: string | null = null;
 
@@ -57,7 +57,7 @@ export abstract class ImageRegistryAdapter {
         // base64 the token
         let accessToken64 = accessToken ? Buffer.from(accessToken).toString('base64') : "";
         this.image = image;
-        this.http = axios.create({
+        this.http = new HttpClient({
             headers: this.createHeaders(accessToken64),
             timeout: ImageRegistryAdapter.REQUEST_TIMEOUT_MS,
         });
