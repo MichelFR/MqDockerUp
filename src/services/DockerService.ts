@@ -432,6 +432,13 @@ export default class DockerService {
         }
         const oldImageId = info.Image;
         const image = info.Config.Image;
+        // Inspect the old image before pulling: once the pull moves the tag,
+        // Docker's containerd image store may no longer find it by ID. Its
+        // defaults tell image settings apart from the user's own.
+        const previousImage = await DockerService.getImageInfo(oldImageId).catch((error: any) => {
+          logger.warn(`Could not inspect image ${oldImageId}, keeping the container's settings as they are: ${error?.message || error}`);
+          return undefined;
+        });
 
         // Store layer progress here
         await HomeassistantService.publishUpdateProgressMessage(info, mqttClient, null, true);
@@ -474,14 +481,10 @@ export default class DockerService {
                   const { endpointsConfig, primaryNetwork } = DockerService.buildNetworkEndpointsConfig(info, containerId);
                   await dropUnsupportedMacAddresses(DockerService.docker, endpointsConfig);
 
-                  // The old image is still there (it is removed below); its
-                  // defaults tell image settings apart from the user's own.
-                  const [previousImage, nextImage] = await Promise.all([oldImageId, image].map(reference =>
-                    DockerService.getImageInfo(reference).catch((error: any) => {
-                      logger.warn(`Could not inspect image ${reference}, keeping the container's settings as they are: ${error?.message || error}`);
-                      return undefined;
-                    })
-                  ));
+                  const nextImage = previousImage && await DockerService.getImageInfo(image).catch((error: any) => {
+                    logger.warn(`Could not inspect image ${image}, keeping the container's settings as they are: ${error?.message || error}`);
+                    return undefined;
+                  });
                   // Anonymous volumes are reattached instead of replaced by
                   // new, empty ones; binds, named volumes and tmpfs are kept.
                   await resolveVolumeNames(DockerService.docker, info);

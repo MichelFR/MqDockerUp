@@ -148,11 +148,13 @@ jobs:
         run: |
           docker run -d --name mqdockerup-ci --platform ${{ matrix.platform }} -e MQTT_CONNECTIONURI=mqtt://127.0.0.1:1 mqdockerup:ci
           trap 'docker rm -f mqdockerup-ci >/dev/null' EXIT
-          for i in $(seq 1 30); do
-            docker logs mqdockerup-ci 2>&1 | grep -q "Database initialized successfully" && break
+          # Wait until the signal handlers are installed (slow under QEMU), so
+          # the docker stop below tests graceful shutdown, not startup timing.
+          for i in $(seq 1 60); do
+            docker logs mqdockerup-ci 2>&1 | grep -q "MqDockerUp started" && break
             sleep 1
           done
-          docker logs mqdockerup-ci 2>&1 | grep -q "Database initialized successfully" || { docker logs mqdockerup-ci; exit 1; }
+          docker logs mqdockerup-ci 2>&1 | grep -q "MqDockerUp started" || { docker logs mqdockerup-ci; exit 1; }
           pid1=$(docker exec mqdockerup-ci sh -c 'tr "\0" " " < /proc/1/cmdline')
           echo "PID 1: $pid1"
           case "$pid1" in */sbin/tini\ --\ node\ *) ;; *) echo "unexpected PID 1"; exit 1 ;; esac

@@ -88,6 +88,9 @@ describeDocker("normal update with a real Docker daemon and registry", () => {
     const oldPlainId = plain.id;
 
     buildAndPush("v2", "");
+    // Diagnostics: is the old image still found by ID once its tag moved?
+    const oldImageId = (await plain.inspect()).Image;
+    console.log(`image store: ${run("info", "--format", "{{json .DriverStatus}}")}; old image ${oldImageId} after retag: ${await docker.getImage(oldImageId).inspect().then(() => "found", (error: any) => `missing (${error.statusCode})`)}`);
     jest.clearAllMocks();
 
     await DockerService.updateContainer(oldPlainId);
