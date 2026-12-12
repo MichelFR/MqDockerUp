@@ -106,3 +106,24 @@ describe('LscrAdapter', () => {
     });
   });
 });
+
+describe('LscrAdapter.checkForNewDigest (through fetch)', () => {
+  let fetchMock: FetchMock;
+  beforeEach(() => { fetchMock = mockFetch(); });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('returns the digest of the first result when it has images', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ results: [{ digest: 'sha256:def456', images: [{ architecture: 'arm64' }] }] }));
+    await expect(new LscrAdapter('lscr.io/linuxserver/sonarr').checkForNewDigest()).resolves.toEqual({ newDigest: 'def456' });
+  });
+
+  it('returns a null digest when the result lists no images', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ results: [{ digest: 'sha256:def456', images: [] }] }));
+    await expect(new LscrAdapter('lscr.io/linuxserver/sonarr').checkForNewDigest()).resolves.toEqual({ newDigest: null });
+  });
+
+  it('rejects with the HTTP status when the lookup fails', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({}, { status: 503 }));
+    await expect(new LscrAdapter('lscr.io/linuxserver/sonarr').checkForNewDigest()).rejects.toMatchObject({ status: 503 });
+  });
+});

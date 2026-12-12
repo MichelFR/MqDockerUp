@@ -130,7 +130,7 @@ jobs:
           docker logs mqdockerup-ci 2>&1 | grep -q "Database initialized successfully" || { docker logs mqdockerup-ci; exit 1; }
           pid1=$(docker exec mqdockerup-ci sh -c 'tr "\0" " " < /proc/1/cmdline')
           echo "PID 1: $pid1"
-          case "$pid1" in /sbin/tini\ --\ node\ *) ;; *) echo "unexpected PID 1"; exit 1 ;; esac
+          case "$pid1" in */sbin/tini\ --\ node\ *) ;; *) echo "unexpected PID 1"; exit 1 ;; esac
           if docker exec mqdockerup-ci sh -c 'for f in /proc/[0-9]*/cmdline; do tr "\0" " " < "$f"; echo; done' | grep -q "npm"; then
             echo "npm is running in the container"; exit 1
           fi

@@ -107,3 +107,25 @@ describe('DockerHubAdapter', () => {
     });
   });
 });
+
+describe('DockerhubAdapter.checkForNewDigest (through fetch)', () => {
+  let fetchMock: FetchMock;
+  beforeEach(() => { fetchMock = mockFetch(); });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('returns the tag digest when the tag has images', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ digest: 'sha256:abc123', images: [{ architecture: 'amd64' }] }));
+    await expect(new DockerhubAdapter('user/image', '1.2').checkForNewDigest()).resolves.toEqual({ newDigest: 'abc123' });
+    expect(fetchCalls(fetchMock)[0].url).toBe('https://hub.docker.com/v2/repositories/user/image/tags/1.2');
+  });
+
+  it('returns a null digest when the tag lists no images', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ digest: 'sha256:abc123', images: [] }));
+    await expect(new DockerhubAdapter('user/image').checkForNewDigest()).resolves.toEqual({ newDigest: null });
+  });
+
+  it('rejects with the HTTP status for a missing tag', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ message: 'not found' }, { status: 404 }));
+    await expect(new DockerhubAdapter('user/missing').checkForNewDigest()).rejects.toMatchObject({ status: 404 });
+  });
+});
