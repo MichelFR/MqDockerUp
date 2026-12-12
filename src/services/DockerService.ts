@@ -12,6 +12,7 @@ import {mqttClient} from "../index";
 import PullProgressService from "./PullProgressService";
 import SelfUpdateService from "./SelfUpdateService";
 import ConfigService from "./ConfigService";
+import {alignPrimaryMacAddress, copyEndpointConfig, dropUnsupportedMacAddresses} from "../utils/networkEndpoints";
 
 /**
  * Represents a Docker service for managing Docker containers and images.
@@ -295,7 +296,10 @@ export default class DockerService {
   /**
    * Builds the per-network endpoint configuration needed to recreate a
    * container with all of its network attachments (static IPs, aliases,
-   * links) intact. Docker's create API only honors a single endpoint in
+   * links, fixed MAC addresses) intact. MAC addresses still have to be checked
+   * against the network drivers with dropUnsupportedMacAddresses (and only
+   * daemons with API >= 1.54 apply them on secondary networks). Docker's
+   * create API only honors a single endpoint in
    * NetworkingConfig, so the primary network (the one matching
    * HostConfig.NetworkMode, or the first attached network) is returned
    * separately; the rest must be reconnected after creation.
@@ -307,19 +311,12 @@ export default class DockerService {
     info: { NetworkSettings?: any; HostConfig?: any },
     containerId: string
   ): { endpointsConfig: Record<string, any>; primaryNetwork?: string } {
-    const oldShortId = containerId.substring(0, 12);
+    const networkMode = info.HostConfig?.NetworkMode;
     const endpointsConfig: Record<string, any> = {};
     for (const [networkName, endpoint] of Object.entries<any>(info.NetworkSettings?.Networks ?? {})) {
-      endpointsConfig[networkName] = {
-        IPAMConfig: endpoint.IPAMConfig ?? undefined,
-        Links: endpoint.Links ?? undefined,
-        // Docker adds the container's short ID as an implicit alias;
-        // drop it so the new container gets its own.
-        Aliases: (endpoint.Aliases ?? []).filter((alias: string) => alias !== oldShortId),
-      };
+      endpointsConfig[networkName] = copyEndpointConfig(networkName, endpoint, containerId, networkMode);
     }
 
-    const networkMode = info.HostConfig?.NetworkMode;
     const primaryNetwork = networkMode && endpointsConfig[networkMode]
       ? networkMode
       : Object.keys(endpointsConfig)[0];
@@ -349,6 +346,30 @@ export default class DockerService {
         logger.error(`Failed to reconnect network ${networkName} to container ${containerName}: ${e}`);
       }
     }
+  }
+
+  /**
+   * Makes room for the backup name of an update. A stopped leftover backup
+   * (from an interrupted update) is removed, keeping its volumes; a running one
+   * aborts the update before anything is stopped.
+   * @param backupName The name the container being updated is renamed to.
+   */
+  public static async removeStaleBackup(backupName: string): Promise<void> {
+    let backup: ContainerInspectInfo;
+    try {
+      backup = await DockerService.docker.getContainer(backupName).inspect();
+    } catch (err: any) {
+      if (err.statusCode === 404) return;
+      throw err;
+    }
+    if (backup.State?.Running) {
+      throw new Error(`A running container named ${backupName} is in the way of the update. Remove or rename it, then update again.`);
+    }
+    logger.warn(`Removing stale backup container ${backupName} (${backup.Id.substring(0, 12)}) left behind by an earlier update`);
+    // Its discovery topics are keyed by the live name and stay; forgetting its
+    // rows keeps the destroy event from clearing them.
+    await DatabaseService.deleteContainer(backup.Id);
+    await DockerService.docker.getContainer(backup.Id).remove();
   }
 
   /** The configured readiness deadline (seconds) for a self-update replacement. */
@@ -386,6 +407,12 @@ export default class DockerService {
 
       if (info) {
         progressInfo = info;
+        const currentName = info.Name?.replace(/^\//, "") ?? "";
+        if (IgnoreService.isUpdateBackupName(currentName)) {
+          // Left behind by an interrupted update: updating it would stack
+          // another backup suffix onto the name and recreate it under that.
+          throw new Error(`Container ${currentName} is a backup from an interrupted update. Rename it back (docker rename ${currentName} ${currentName.replace(/_mqdockerup_old(_[0-9a-f]{12})?$/, "")}), then update again.`);
+        }
         if (info.Config.Image.toLowerCase().includes("mqdockerup") && !SelfUpdateService.canUpdate(info)) {
           throw new Error("Cannot safely hand off an unidentified or unsupported MqDockerUp container");
         }
@@ -440,6 +467,7 @@ export default class DockerService {
                   }
 
                   const { endpointsConfig, primaryNetwork } = DockerService.buildNetworkEndpointsConfig(info, containerId);
+                  await dropUnsupportedMacAddresses(DockerService.docker, endpointsConfig);
 
                   const containerConfig: any = {
                     ...info,
@@ -461,6 +489,10 @@ export default class DockerService {
                   // The container will start with a new ID
                   containerConfig.Id = "";
 
+                  if (primaryNetwork) {
+                    alignPrimaryMacAddress(containerConfig, endpointsConfig[primaryNetwork], true);
+                  }
+
                   // Mounts need no special handling: info.HostConfig.Binds and
                   // info.HostConfig.Mounts are passed through verbatim, which
                   // preserves bind mounts, named volumes, tmpfs, and all their
@@ -472,6 +504,11 @@ export default class DockerService {
                   const wasRunning = info.State?.Running === true;
                   let newContainer: Docker.Container | undefined;
                   try {
+                    // A backup left behind by an interrupted update would make
+                    // the rename below fail after the container was stopped.
+                    const backupName = `${containerConfig.name}_mqdockerup_old`;
+                    await DockerService.removeStaleBackup(backupName);
+
                     // Stop the old container, tolerating one that is already
                     // stopped (Docker answers 304 in that case).
                     try {
@@ -485,8 +522,18 @@ export default class DockerService {
                     // Rename the old container out of the way instead of removing
                     // it, so a failed creation can be rolled back without losing
                     // the container.
-                    const backupName = `${containerConfig.name}_mqdockerup_old`;
-                    await container.rename({ name: backupName });
+                    try {
+                      await container.rename({ name: backupName });
+                    } catch (error) {
+                      if (wasRunning) {
+                        try {
+                          await container.start();
+                        } catch (startError) {
+                          logger.error(`Could not restart container ${containerConfig.name} after the failed rename: ${startError}`);
+                        }
+                      }
+                      throw error;
+                    }
 
                     try {
                       newContainer = await DockerService.docker.createContainer(containerConfig);

@@ -81,56 +81,33 @@ export default class ConfigService {
         }
       };
 
-      const config = yaml.parse(fs.readFileSync("config.yaml", "utf8"));
-
-      // Override the main values with the environment variables
-
-      for (const key of Object.keys(defaults.main)) {
-        const envKey = process.env[`MAIN_${key.toUpperCase()}`];
-        if (envKey !== undefined) {
-          config.main[key] = envKey;
-        }
+      // An empty config.yaml parses to null; a section may be missing or empty.
+      const config = yaml.parse(fs.readFileSync("config.yaml", "utf8")) ?? {};
+      const hasMqttSection = config.mqtt != null;
+      for (const section of Object.keys(defaults)) {
+        config[section] = config[section] ?? {};
       }
 
-      for (const key of Object.keys(defaults.mqtt)) {
-        const envKey = process.env[`MQTT_${key.toUpperCase()}`];
-        if (envKey !== undefined) {
-          config.mqtt[key] = envKey;
-        }
-      }
-
-      for (const key of Object.keys(defaults.accessTokens)) {
-        const envKey = process.env[`ACCESSTOKENS_${key.toUpperCase()}`];
-        if (envKey !== undefined) {
-          config.accessTokens[key] = envKey;
-        }
-      }
-
-      for (const key of Object.keys(defaults.ignore)) {
-        const envKey = process.env[`IGNORE_${key.toUpperCase()}`];
-        if (envKey !== undefined) {
-          config.ignore[key] = envKey;
-        }
-      }
-
-      // Ensure the section exists so env-only setups (or configs predating
-      // this option) don't crash when a MONITOR_* variable is provided.
-      config.monitor = config.monitor || {};
-      for (const key of Object.keys(defaults.monitor)) {
-        const envKey = process.env[`MONITOR_${key.toUpperCase()}`];
-        if (envKey !== undefined) {
-          config.monitor[key] = envKey;
-        }
-      }
-
-      for (const key of Object.keys(defaults.logs)) {
-        const envKey = process.env[`LOGS_${key.toUpperCase()}`];
-        if (envKey !== undefined) {
-          config.logs[key] = envKey;
+      // Override the values with the environment variables (env wins over config.yaml)
+      const envPrefixes: Record<string, string> = {
+        main: "MAIN",
+        mqtt: "MQTT",
+        accessTokens: "ACCESSTOKENS",
+        ignore: "IGNORE",
+        monitor: "MONITOR",
+        logs: "LOGS",
+      };
+      for (const [section, prefix] of Object.entries(envPrefixes)) {
+        for (const key of Object.keys((defaults as any)[section])) {
+          const envKey = process.env[`${prefix}_${key.toUpperCase()}`];
+          if (envKey !== undefined) {
+            config[section][key] = envKey;
+          }
         }
       }
 
       // #region "Deprecation Messages"
+      // Checked before the defaults are merged in, so only values the user set count.
 
       if (config.main["interval"] !== undefined) {
         logger.warn("The property `main.interval` is deprecated, please use `main.containerCheckInterval` instead.");
@@ -148,20 +125,48 @@ export default class ConfigService {
 
       }
 
-      if (config.mqtt?.haLegacy !== undefined || process.env.MQTT_HALEGACY !== undefined) {
+      if (config.mqtt.haLegacy !== undefined || process.env.MQTT_HALEGACY !== undefined) {
         logger.warn("The property `mqtt.haLegacy`/`MQTT_HALEGACY` was removed in v2.2.0 and is ignored. The update entity always uses the Home Assistant 2024.11+ format.");
         delete config.mqtt.haLegacy;
       }
 
       // #endregion "Deprecation"
 
+      // Merge every section per key (defaults < config.yaml < env), so a partial
+      // section keeps the defaults of the keys it leaves out. Empty (null) values
+      // in config.yaml (`username:`) mean "empty", not the default, so for
+      // example an empty username still connects anonymously.
+      // Keys that cannot meaningfully be empty fall back to their default instead.
+      const requiredKeys = ["mqtt.connectionUri", "mqtt.topic", "mqtt.discoveryPrefix"];
+      // The broker identity stays as it was before per-key defaults: inside an
+      // mqtt section that leaves them out, a missing clientId still means a
+      // random client ID and a missing username/password still means anonymous.
+      // Defaulting them to "mqdockerup"/"ha" would make several instances kick
+      // each other off the broker, or send a username the broker rejects.
+      const identityKeys = hasMqttSection ? ["clientId", "username", "password"] : [];
+      for (const [section, values] of Object.entries(defaults)) {
+        const merged: Record<string, any> = { ...values };
+        if (section === "mqtt") {
+          for (const key of identityKeys) delete merged[key];
+        }
+        for (const [key, value] of Object.entries(config[section])) {
+          if ((value === null || value === "") && requiredKeys.includes(`${section}.${key}`)) {
+            continue;
+          } else if (value === null) {
+            merged[key] = typeof (values as any)[key] === "string" ? "" : (values as any)[key];
+          } else if (value !== undefined) {
+            merged[key] = value;
+          }
+        }
+        config[section] = merged;
+      }
+
       // Sync intervals if updateCheckInterval is empty
       if (config.main["updateCheckInterval"] === undefined || config.main["updateCheckInterval"] == "") {
         config.main["updateCheckInterval"] = config.main["containerCheckInterval"];
       }
 
-      // Merge the config values with the default values
-      return Object.assign(defaults, config);
+      return config;
     } catch (e) {
       logger.error(e);
     }

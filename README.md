@@ -99,6 +99,8 @@ The MQTT configuration is specified in the `mqtt` section of `config.yaml`:
 | `allowInvalidCerts` | `MQTT_ALLOWINVALIDCERTS` | `boolean` | `false` | Skip TLS certificate verification for `mqtts://`/`wss://` brokers. Insecure: use only as a last resort, prefer `caFile`/`serverName`. Only `true` disables verification. |
 
 > [!IMPORTANT]
+> **Upgrade note (defaults per key):** a key left out of a section of `config.yaml` now takes its documented default, even when the section sets other keys. Before, a partial `mqtt` section dropped all its defaults (and published discovery under an `undefined/` prefix; recorded topics are cleaned up automatically on startup, leftover `undefined/#` retained topics can be deleted manually). An empty `connectionUri`, `topic` or `discoveryPrefix` also takes its default. Exception: `clientId`, `username` and `password` left out of an `mqtt` section keep their old behaviour (random client ID, anonymous login), so existing broker setups keep working.
+
 > **Upgrade note (TLS):** the broker certificate is now verified by default for `mqtts://` and `wss://` connections. The certificate must be valid and match the host in `connectionUri` (or `serverName`, if set).
 > - **Self-signed broker / private CA:** set `caFile` to the broker's certificate or the CA that issued it (PEM). Public root CAs stay trusted, so `caFile` only needs your own certificate(s), not a full chain up to a public root.
 > - **Connecting by IP** (e.g. `mqtts://192.168.1.10:8883`) to a certificate issued for a hostname: additionally set `serverName` to that hostname (e.g. `mqtt.home.lan`). Verification stays fully enabled.

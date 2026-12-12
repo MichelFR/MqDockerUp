@@ -2,6 +2,7 @@ import DatabaseService from "./DatabaseService";
 import logger from "./LoggerService";
 
 const LEGACY_TOPIC_CLEANUP_KEY = "legacyContainerTopicCleanup";
+const UNDEFINED_PREFIX_CLEANUP_KEY = "undefinedDiscoveryPrefixCleanup";
 
 /**
  * Runs one-off data/MQTT migrations on startup.
@@ -14,10 +15,38 @@ export default class MigrationService {
    * @param client The connected MQTT client.
    */
   public static runStartupMigrations(client: any): void {
-    try {
-      this.clearLegacyDiscoveryTopics(client);
-    } catch (err: any) {
-      logger.error(`Startup migration failed: ${err?.message || err}`);
+    for (const migration of [this.clearLegacyDiscoveryTopics, this.clearUndefinedPrefixTopics]) {
+      try {
+        migration.call(this, client);
+      } catch (err: any) {
+        logger.error(`Startup migration failed: ${err?.message || err}`);
+      }
+    }
+  }
+
+  /**
+   * One-time cleanup for #695: a partial `mqtt` config section used to drop the
+   * default discovery prefix, so discovery configs were published (retained)
+   * under `undefined/...`. Clears those topics on the broker and forgets them in
+   * the database; the containers stay known and their discovery is republished
+   * (and recorded) under the configured prefix by the next sweep.
+   * @param client The connected MQTT client.
+   */
+  private static clearUndefinedPrefixTopics(client: any): void {
+    if (DatabaseService.getMeta(UNDEFINED_PREFIX_CLEANUP_KEY)) {
+      return;
+    }
+
+    const topics = DatabaseService.getAllTopics().filter(({ topic }) => topic?.startsWith("undefined/"));
+    for (const { topic } of topics) {
+      client.publish(topic, "", { retain: true, qos: 0 });
+      DatabaseService.deleteTopic(topic);
+    }
+
+    DatabaseService.setMeta(UNDEFINED_PREFIX_CLEANUP_KEY, "done");
+
+    if (topics.length > 0) {
+      logger.info(`Migration: cleared ${topics.length} discovery topic(s) published under the "undefined" prefix; they will be republished under the configured discovery prefix.`);
     }
   }
 

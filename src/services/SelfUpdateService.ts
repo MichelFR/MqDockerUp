@@ -3,6 +3,7 @@ import {readFileSync, writeFileSync, unlinkSync} from "fs";
 import {PassThrough} from "stream";
 import {isDeepStrictEqual} from "util";
 import path from "path";
+import {alignPrimaryMacAddress, copyEndpointConfig, dropUnsupportedMacAddresses} from "../utils/networkEndpoints";
 
 /** Replaces this instance from a short-lived process that survives its shutdown. */
 export default class SelfUpdateService {
@@ -181,16 +182,15 @@ export default class SelfUpdateService {
     const name = config.name!;
     const endpoints: Record<string, any> = {};
     for (const [network, endpoint] of Object.entries(info.NetworkSettings.Networks || {})) {
-      endpoints[network] = {
-        IPAMConfig: endpoint.IPAMConfig || undefined,
-        Links: endpoint.Links || undefined,
-        Aliases: endpoint.Aliases?.filter((alias: string) => alias !== containerId.substring(0, 12)),
-      };
+      endpoints[network] = copyEndpointConfig(network, endpoint, containerId, info.HostConfig.NetworkMode);
     }
+    await dropUnsupportedMacAddresses(docker, endpoints);
     const primary = Object.keys(endpoints).find(network => network === info.HostConfig.NetworkMode) || Object.keys(endpoints)[0];
-    if (primary && !["host", "none", "bridge"].includes(primary)) {
+    const primarySent = !!primary && !["host", "none", "bridge"].includes(primary);
+    if (primarySent) {
       config.NetworkingConfig = { EndpointsConfig: { [primary]: endpoints[primary] } };
     }
+    if (primary) alignPrimaryMacAddress(config as any, endpoints[primary], primarySent);
     let replacement: Docker.Container | undefined;
     let stopped = false;
     let renamed = false;

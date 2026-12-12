@@ -56,6 +56,14 @@ export default class DatabaseService {
     }
 
     /**
+     * Deletes a stored topic, whichever container it belongs to.
+     * @param topic The topic
+     */
+    public static deleteTopic(topic: string) {
+        this.db.prepare('DELETE FROM topics WHERE topic = ?').run(topic);
+    }
+
+    /**
      * Gets all stored topics across every container.
      * @return An array of { topic, containerId } rows.
      */

@@ -15,6 +15,7 @@ import TimeService from "./services/TimeService";
 import logger from "./services/LoggerService"
 import MqttTlsService, { MqttTlsOptions } from "./services/MqttTlsService";
 import SelfUpdateService from "./services/SelfUpdateService";
+import IgnoreService from "./services/IgnoreService";
 import { debounce } from "./utils/debounce";
 
 const config = ConfigService.getConfig();
@@ -50,9 +51,13 @@ const discoveryHandoff = (async () => {
   }
 })();
 
+// An empty username connects anonymously. MQTT forbids a password without a
+// username (mqtt-packet refuses to encode it), so drop the password as well.
+const mqttUsername: string | undefined = config.mqtt.username || undefined;
+
 const client = mqtt.connect(config.mqtt.connectionUri, {
-  username: config.mqtt.username,
-  password: config.mqtt.password,
+  username: mqttUsername,
+  password: mqttUsername ? config.mqtt.password : undefined,
   protocolVersion: ConfigService.autoParseEnvVariable(config.mqtt.protocolVersion),
   // mqtt.js expects milliseconds; the config value is documented in seconds.
   connectTimeout: Number(ConfigService.autoParseEnvVariable(config.mqtt.connectTimeout) ?? 60) * 1000,
@@ -86,12 +91,32 @@ const getStoredContainers = (): Promise<any[]> =>
     });
   });
 
+/** The backup name a container still carries after an interrupted update, if any. */
+const getUpdateBackupName = async (containerId: string): Promise<string | undefined> => {
+  try {
+    const name = (await DockerService.docker.getContainer(containerId).inspect())?.Name?.replace(/^\//, "");
+    return name && IgnoreService.isUpdateBackupName(name) ? name : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /** Removes containers from Home Assistant that are in the database but no longer exist in Docker. */
 const removeVanishedContainers = async (containers: any[]): Promise<void> => {
   logger.info("Checking for removed containers...");
   for (const stored of await getStoredContainers()) {
     if (stored.id === SelfUpdateService.predecessorContainerId) continue;
+    // Mid-update the old container carries the (ignored) backup name and the
+    // replacement does not exist yet; the update republishes it when done.
+    if (DockerService.updatingContainers.includes(stored.id)) continue;
     if (!containers.some(container => container.Id === stored.id)) {
+      // An interrupted update can leave the only copy of a container under the
+      // (ignored) backup name. Keep its entities and tell the user how to recover.
+      const backupName = await getUpdateBackupName(stored.id);
+      if (backupName && !containers.some(container => container.Name?.replace(/^\//, "") === stored.name?.replace(/^\//, ""))) {
+        logger.warn(`Container ${stored.name} is only left as ${backupName} after an interrupted update. Rename it back to ${stored.name?.replace(/^\//, "")} (docker rename ${backupName} ${stored.name?.replace(/^\//, "")}) and start it if needed.`);
+        continue;
+      }
       // A rollback reuses the same name and retained discovery topics. Forget
       // only the failed replacement's DB rows, not the restored instance's topics.
       if (containers.some(container => container.Name?.replace(/^\//, "") === stored.name?.replace(/^\//, ""))) {
@@ -136,6 +161,10 @@ const refreshContainer = async (containerId: string, renamed = false): Promise<v
   try {
     await discoveryHandoff;
     if (containerId === predecessorId) return;
+    // MqDockerUp is replacing this container (or this is the replacement).
+    // The rename to the backup name must not clear the real entities; the
+    // update publishes the new container itself when it is done.
+    if (DockerService.updatingContainers.includes(containerId)) return;
     if (renamed) {
       // Topics are keyed by container name; clear the ones under the old name.
       await HomeassistantService.removeContainer(client, containerId);
@@ -158,6 +187,12 @@ const refreshContainer = async (containerId: string, renamed = false): Promise<v
         } catch (error: any) {
           if (error.statusCode !== 404) throw error;
         }
+      }
+      // Same as the sweep: keep a container stranded under its backup name visible.
+      const backupName = await getUpdateBackupName(containerId);
+      if (backupName) {
+        logger.warn(`Container ${stored?.name ?? containerId.substring(0, 12)} is only left as ${backupName} after an interrupted update. Rename it back and start it if needed.`);
+        return;
       }
       if (await HomeassistantService.removeContainer(client, containerId)) {
         logger.info(`Removed missing container ${containerId.substring(0, 12)} from Home Assistant and database.`);
@@ -321,9 +356,16 @@ client.on("message", async (topic: string, message: any) => {
   }
 
   logger.info(`Got ${commandName} message for ${data.containerId}`);
-  await command.run(data.containerId);
-  logger.info(command.done);
+  try {
+    await command.run(data.containerId);
+    logger.info(command.done);
+  } catch (error) {
+    // E.g. stopping an already stopped container (Docker answers 304). This
+    // runs in an event listener: a rejection would end the whole process.
+    logger.error(`Failed to ${commandName} container ${String(data.containerId).substring(0, 12)}:`, error);
+  }
 
+  // Also after a failure, so Home Assistant shows the actual state again.
   if (command.refresh) {
     await refreshContainer(data.containerId);
   }

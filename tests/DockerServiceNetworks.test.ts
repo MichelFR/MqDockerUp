@@ -7,6 +7,7 @@ jest.mock("../src/index", () => ({
 }));
 
 import DockerService from "../src/services/DockerService";
+import { dropUnsupportedMacAddresses } from "../src/utils/networkEndpoints";
 
 const CONTAINER_ID = "abcdef123456abcdef123456abcdef123456abcdef123456abcdef123456abcd";
 const SHORT_ID = CONTAINER_ID.substring(0, 12);
@@ -96,6 +97,70 @@ describe("DockerService.buildNetworkEndpointsConfig", () => {
       Aliases: [],
     });
     expect(sparse.primaryNetwork).toBe("net");
+  });
+});
+
+describe("MAC address preservation (#683)", () => {
+  test("copies a fixed endpoint MAC, but not an empty one or one in host mode", () => {
+    const { endpointsConfig } = DockerService.buildNetworkEndpointsConfig({
+      HostConfig: { NetworkMode: "lan" },
+      NetworkSettings: {
+        Networks: {
+          lan: { MacAddress: "02:42:c0:a8:01:0a", Aliases: [] },
+          proxy: { MacAddress: "", Aliases: [] },
+        },
+      },
+    }, CONTAINER_ID);
+    expect(endpointsConfig.lan.MacAddress).toBe("02:42:c0:a8:01:0a");
+    expect(endpointsConfig.proxy).not.toHaveProperty("MacAddress");
+
+    const host = DockerService.buildNetworkEndpointsConfig({
+      HostConfig: { NetworkMode: "host" },
+      NetworkSettings: { Networks: { host: { MacAddress: "02:42:c0:a8:01:0b" } } },
+    }, CONTAINER_ID);
+    expect(host.endpointsConfig.host).not.toHaveProperty("MacAddress");
+
+    const shared = DockerService.buildNetworkEndpointsConfig({
+      HostConfig: { NetworkMode: "container:abc" },
+      NetworkSettings: { Networks: { lan: { MacAddress: "02:42:c0:a8:01:0c" } } },
+    }, CONTAINER_ID);
+    expect(shared.endpointsConfig.lan).not.toHaveProperty("MacAddress");
+  });
+
+  test("drops the MAC on ipvlan and uninspectable networks only", async () => {
+    const drivers: Record<string, string> = { ipvlan_custom: "ipvlan", macvlan_lan: "macvlan", bridge_net: "bridge" };
+    const getNetwork = jest.fn((name: string) => ({
+      inspect: name in drivers ? jest.fn().mockResolvedValue({ Driver: drivers[name] }) : jest.fn().mockRejectedValue(new Error("not found")),
+    }));
+    const endpoints: Record<string, any> = {
+      ipvlan_custom: { MacAddress: "02:00:00:00:00:01" },
+      macvlan_lan: { MacAddress: "02:00:00:00:00:02" },
+      bridge_net: { MacAddress: "02:00:00:00:00:03" },
+      gone: { MacAddress: "02:00:00:00:00:04" },
+      plain: { Aliases: [] },
+    };
+
+    await dropUnsupportedMacAddresses({ getNetwork } as any, endpoints);
+
+    expect(endpoints.ipvlan_custom).not.toHaveProperty("MacAddress");
+    expect(endpoints.gone).not.toHaveProperty("MacAddress");
+    expect(endpoints.macvlan_lan.MacAddress).toBe("02:00:00:00:00:02");
+    expect(endpoints.bridge_net.MacAddress).toBe("02:00:00:00:00:03");
+    expect(getNetwork).not.toHaveBeenCalledWith("plain");
+  });
+
+  test("does not pin an automatic, IP-derived MAC", () => {
+    const { endpointsConfig } = DockerService.buildNetworkEndpointsConfig({
+      HostConfig: { NetworkMode: "app" },
+      NetworkSettings: {
+        Networks: {
+          app: { MacAddress: "02:42:ac:12:00:05", IPAddress: "172.18.0.5", Aliases: [] },
+          lan: { MacAddress: "02:42:AC:12:00:06", IPAddress: "172.18.0.5", Aliases: [] },
+        },
+      },
+    }, CONTAINER_ID);
+    expect(endpointsConfig.app).not.toHaveProperty("MacAddress");
+    expect(endpointsConfig.lan.MacAddress).toBe("02:42:AC:12:00:06");
   });
 });
 

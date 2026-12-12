@@ -139,4 +139,43 @@ describe("HomeassistantService.publishImageUpdateMessage", () => {
     expect(payload.installed_version).toBe("1.2.3");
     expect(payload.latest_version).toBe("1.2.3");
   });
+
+  test("leaves release_url out instead of linking MqDockerUp when no source repo is known (#611)", async () => {
+    setup("1.2.3", "1.3.0");
+    const client = { publish: jest.fn() };
+
+    await HomeassistantService.publishImageUpdateMessage(container, client);
+
+    const payload = publishedPayload(client);
+    expect(payload).not.toHaveProperty("release_url");
+    expect(client.publish.mock.calls[0][1]).not.toContain("MichelFR/MqDockerUp/releases");
+  });
+
+  test("links the releases page of a found source repo", async () => {
+    setup("1.2.3", "1.3.0");
+    jest.spyOn(DockerService, "getSourceRepo").mockResolvedValue("https://github.com/nginx/nginx.git/");
+    const client = { publish: jest.fn() };
+
+    await HomeassistantService.publishImageUpdateMessage(container, client);
+
+    expect(publishedPayload(client).release_url).toBe("https://github.com/nginx/nginx/releases");
+  });
 });
+
+describe("HomeassistantService.getReleaseUrl", () => {
+  test.each([
+    [null, null],
+    [undefined, null],
+    ["", null],
+    ["not a url", null],
+    ["git@github.com:x/y.git", null],
+    ["https://github.com/x/y", "https://github.com/x/y/releases"],
+    ["https://github.com/x/y/", "https://github.com/x/y/releases"],
+    ["https://github.com/x/y.git", "https://github.com/x/y/releases"],
+    ["https://gitlab.com/group/sub/proj", "https://gitlab.com/group/sub/proj/-/releases"],
+    ["https://codeberg.org/x/y.git", "https://codeberg.org/x/y"],
+  ])("%p -> %p", (sourceRepo, expected) => {
+    expect(HomeassistantService.getReleaseUrl(sourceRepo as any)).toBe(expected);
+  });
+});
+

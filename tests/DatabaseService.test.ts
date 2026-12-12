@@ -151,6 +151,17 @@ describe("DatabaseService (node:sqlite)", () => {
       expect(db.getAllTopics()).toStrictEqual([{ id: 2, topic: "b/config", containerId: "c2" }]);
     });
 
+    it("deletes a single topic and keeps the container", async () => {
+      await db.addContainer("c1", "web", "nginx", "latest");
+      await db.addTopic("undefined/sensor/web/docker_id/config", "c1");
+      await db.addTopic("homeassistant/sensor/web/docker_id/config", "c1");
+
+      db.deleteTopic("undefined/sensor/web/docker_id/config");
+
+      await expect(db.containerExists("c1")).resolves.toBe(true);
+      expect(db.getAllTopics()).toStrictEqual([{ id: 2, topic: "homeassistant/sensor/web/docker_id/config", containerId: "c1" }]);
+    });
+
     it("reads and overwrites meta values", () => {
       expect(db.getMeta("flag")).toBeUndefined();
       db.setMeta("flag", "done");
