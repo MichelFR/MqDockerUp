@@ -95,6 +95,24 @@ describe("httpGet", () => {
     expect(error.code).toBe("ECONNREFUSED");
   });
 
+  test("adds the error code to the message when the cause message lacks it", async () => {
+    const cause = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    fetchMock.mockRejectedValueOnce(new TypeError("fetch failed", { cause }));
+
+    const error = await httpGet("https://example.test/").catch((e) => e);
+
+    expect(String(error)).toBe("TypeError: fetch failed: ECONNRESET socket hang up");
+    expect(error.code).toBe("ECONNRESET");
+  });
+
+  test("passes timeouts and aborts through unchanged even when they carry a cause", async () => {
+    for (const name of ["TimeoutError", "AbortError"]) {
+      const error = Object.assign(new Error("aborted", { cause: new Error("reason") }), { name });
+      fetchMock.mockRejectedValueOnce(error);
+      await expect(httpGet("https://example.test/")).rejects.toBe(error);
+    }
+  });
+
   test("passes timeouts, aborts and errors without a cause through unchanged", async () => {
     const errors = [new DOMException("The operation was aborted due to timeout", "TimeoutError"), new DOMException("This operation was aborted", "AbortError"), new TypeError("fetch failed")];
     for (const error of errors) {
@@ -211,6 +229,19 @@ describe("with the real fetch", () => {
     const error = await new HttpClient({ timeout: 50 }).get(slow).catch((e) => e);
 
     expect(error.name).toBe("TimeoutError");
+  });
+
+  test("names the cause when the connection drops while the body is read", async () => {
+    const dropping = await listen((req, res) => {
+      res.writeHead(200, { "content-type": "application/json", "content-length": "100" }).write("{", () => req.socket.destroy());
+    });
+
+    const error = await httpGet(dropping, { timeout: 5000 }).catch((e) => e);
+
+    // undici rejects body reads with a bare "TypeError: terminated"; the reason is in error.cause.
+    expect(String(error)).toBe("TypeError: terminated: UND_ERR_SOCKET other side closed");
+    expect(error.code).toBe("UND_ERR_SOCKET");
+    expect(error.cause.code).toBe("UND_ERR_SOCKET");
   });
 
   test("names the cause of a refused connection", async () => {
