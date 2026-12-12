@@ -16,14 +16,22 @@ MqDockerUp uses various Docker Registry APIs (DockerHub/GHCR/LSCR) to get inform
 
 ### Standalone application
 
-1. Clone the repository and install dependencies with`npm install`.
-2. Change the`config.yaml` file with your desired configuration.
-3. Build the project with`npm run build`.
-4. Run the project with`npm run start`.
+Requires Node.js 26 or newer (SQLite and HTTP use Node's built-in `node:sqlite` and `fetch`).
+
+1. Clone the repository and install dependencies with `npm ci`.
+2. Change the `config.yaml` file with your desired configuration.
+3. Build the project with `npm run build`.
+4. Run the project with `npm run start` (runs `node --enable-source-maps dist/index.js`, so stack traces point at the TypeScript sources).
+
+Registry requests use Node's built-in `fetch`, which ignores `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` unless `NODE_USE_ENV_PROXY=1` is set as well (also in Docker: add it next to your proxy variables). The Docker socket connection is never proxied.
+
+For development, `npm run typecheck` type-checks the sources and tests and `npx jest` runs the tests.
 
 ### Docker
  * [`Docker run`](#run)
  * [`Docker Compose/Docker-compose`](#compose)
+
+The image runs `node --enable-source-maps dist/index.js` directly under [tini](https://github.com/krallin/tini) (`ENTRYPOINT ["/sbin/tini", "--"]`), so no `init: true`/`--init` is needed and `docker stop` shuts MqDockerUp down gracefully. It contains only the compiled app and its production dependencies. Containers created from older images (which started through `npm run start`) switch to the new command automatically on a [self-update](#self-update) unless you overrode the command or entrypoint yourself.
 
 #### Notable Path/`Binds`/`Volumes`
   * Path required to access the docker API: `/var/run/docker.sock:/var/run/docker.sock` 

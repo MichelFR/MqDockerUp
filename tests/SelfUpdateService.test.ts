@@ -225,6 +225,59 @@ describe("SelfUpdateService", () => {
     expect(SelfUpdateService.buildConfig(info, previous, next).Cmd).toEqual(["custom"]);
   });
 
+  describe("update from an image started by npm to one started by node under tini", () => {
+    // Images up to v2.3.0 inherited node:alpine's ENTRYPOINT and ran CMD ["npm", "run", "start"];
+    // newer images run node directly under tini.
+    const npmImage = (entrypoint: string[] | null): any => ({Config: {Entrypoint: entrypoint, Cmd: ["npm", "run", "start"], WorkingDir: "/app", Env: ["NODE_VERSION=26.0.0"], Labels: {}}});
+    const tiniImage: any = {Config: {Entrypoint: ["/sbin/tini", "--"], Cmd: ["node", "--enable-source-maps", "dist/index.js"], WorkingDir: "/app", Env: ["NODE_VERSION=26.13.0"], Labels: {}}};
+
+    test.each([
+      ["inherited docker-entrypoint.sh", ["docker-entrypoint.sh"]],
+      ["no entrypoint", null],
+    ])("takes the new Entrypoint and Cmd for a container created with the old defaults (%s)", (_name, entrypoint) => {
+      const previous = npmImage(entrypoint);
+      info.Config = {...info.Config, Entrypoint: entrypoint, Cmd: ["npm", "run", "start"], WorkingDir: "/app", Env: [...previous.Config.Env, "MQTT_PASSWORD=secret"]};
+
+      const config = SelfUpdateService.buildConfig(info, previous, tiniImage);
+
+      expect(config.Entrypoint).toEqual(["/sbin/tini", "--"]);
+      expect(config.Cmd).toEqual(["node", "--enable-source-maps", "dist/index.js"]);
+      expect(config.WorkingDir).toBe("/app");
+      expect(config.Env).toEqual(["NODE_VERSION=26.13.0", "MQTT_PASSWORD=secret", `MQDOCKERUP_PREDECESSOR_ID=${id}`]);
+    });
+
+    test("keeps an entrypoint or command the user set on the old container", () => {
+      const previous = npmImage(["docker-entrypoint.sh"]);
+      info.Config = {...info.Config, Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start", "--", "--trace-warnings"]};
+      expect(SelfUpdateService.buildConfig(info, previous, tiniImage)).toMatchObject({
+        Entrypoint: ["/sbin/tini", "--"], Cmd: ["npm", "run", "start", "--", "--trace-warnings"],
+      });
+
+      info.Config = {...info.Config, Entrypoint: ["/custom-entrypoint.sh"], Cmd: ["npm", "run", "start"]};
+      expect(SelfUpdateService.buildConfig(info, previous, tiniImage)).toMatchObject({
+        Entrypoint: ["/custom-entrypoint.sh"], Cmd: ["node", "--enable-source-maps", "dist/index.js"],
+      });
+    });
+
+    test("the replacement container is created with node under tini", async () => {
+      const previous = npmImage(["docker-entrypoint.sh"]);
+      info.Config = {...info.Config, Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start"], WorkingDir: "/app"};
+      // replace() inspects the tag (the new image) and the container's own image (the old one)
+      docker.getImage.mockImplementation((ref: string) => ({
+        inspect: jest.fn().mockResolvedValue(ref === info.Image ? {Id: info.Image, ...previous} : {Id: imageId, ...tiniImage}),
+        remove: jest.fn(),
+      }));
+
+      await SelfUpdateService.replace(docker, id, imageId);
+
+      expect(docker.createContainer).toHaveBeenCalledWith(expect.objectContaining({
+        Image: "micrib/mqdockerup:latest",
+        Entrypoint: ["/sbin/tini", "--"],
+        Cmd: ["node", "--enable-source-maps", "dist/index.js"],
+      }));
+    });
+  });
+
   test.each([0, 1, 137])("reconciles helper exit %s without losing failure logs", async status => {
     jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
     jest.spyOn(console, "error").mockImplementation(() => {});

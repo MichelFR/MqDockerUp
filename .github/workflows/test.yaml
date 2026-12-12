@@ -100,3 +100,40 @@ jobs:
             node -e "require(\"./dist/services/SelfUpdateService\").default.helperCommand().join(\" \") === \"dist/self-update.js\" || process.exit(1)"
             node dist/self-update.js 2>&1 | grep -q "Invalid self-update container or image ID"
             echo "compiled app and helper OK"'
+
+      - name: Check runtime image layout
+        run: |
+          entrypoint=$(docker image inspect mqdockerup:ci --format '{{json .Config.Entrypoint}}')
+          cmd=$(docker image inspect mqdockerup:ci --format '{{json .Config.Cmd}}')
+          echo "Entrypoint: $entrypoint Cmd: $cmd"
+          test "$entrypoint" = '["/sbin/tini","--"]'
+          test "$cmd" = '["node","--enable-source-maps","dist/index.js"]'
+          docker run --rm --platform ${{ matrix.platform }} --entrypoint sh mqdockerup:ci -c '
+            set -e
+            for dev in jest typescript @swc/core @swc/jest @types/jest @types/dockerode @types/figlet ts-node source-map-support; do
+              if [ -e "node_modules/$dev" ]; then echo "devDependency $dev found in the runtime image"; exit 1; fi
+            done
+            for path in src tests tsconfig.json; do
+              if [ -e "$path" ]; then echo "build input $path found in the runtime image"; exit 1; fi
+            done
+            test -f package.json && test -f config.yaml && test -f dist/self-update.js
+            echo "runtime image contains production dependencies only"'
+
+      - name: Check that node runs under tini, not npm
+        run: |
+          docker run -d --name mqdockerup-ci --platform ${{ matrix.platform }} -e MQTT_CONNECTIONURI=mqtt://127.0.0.1:1 mqdockerup:ci
+          trap 'docker rm -f mqdockerup-ci >/dev/null' EXIT
+          for i in $(seq 1 30); do
+            docker logs mqdockerup-ci 2>&1 | grep -q "Database initialized successfully" && break
+            sleep 1
+          done
+          docker logs mqdockerup-ci 2>&1 | grep -q "Database initialized successfully" || { docker logs mqdockerup-ci; exit 1; }
+          pid1=$(docker exec mqdockerup-ci sh -c 'tr "\0" " " < /proc/1/cmdline')
+          echo "PID 1: $pid1"
+          case "$pid1" in /sbin/tini\ --\ node\ *) ;; *) echo "unexpected PID 1"; exit 1 ;; esac
+          if docker exec mqdockerup-ci sh -c 'for f in /proc/[0-9]*/cmdline; do tr "\0" " " < "$f"; echo; done' | grep -q "npm"; then
+            echo "npm is running in the container"; exit 1
+          fi
+          # SIGTERM reaches node through tini: the app shuts down gracefully
+          docker stop -t 20 mqdockerup-ci >/dev/null
+          docker logs mqdockerup-ci 2>&1 | grep -q "MqDockerUp gracefully stopped" || { docker logs mqdockerup-ci; exit 1; }
