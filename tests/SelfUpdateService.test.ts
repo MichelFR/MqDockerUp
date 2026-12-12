@@ -175,6 +175,49 @@ describe("SelfUpdateService", () => {
     expect(config.Labels["mqdockerup.ignore_container"]).toBe("true");
   });
 
+  describe("Docker's containerd image store (old image gone by ID after the pull)", () => {
+    const previous = {Config: {Cmd: ["npm", "run", "start"], Entrypoint: ["docker-entrypoint.sh"], Env: ["NODE_ENV=production"], Labels: {}}};
+    const next = {Id: imageId, Config: {Cmd: ["node", "dist/index.js"], Entrypoint: ["/sbin/tini", "--"], Env: ["NODE_ENV=production"], Labels: {}}};
+
+    beforeEach(() => {
+      docker.getImage.mockImplementation((ref: string) => ({
+        inspect: ref === info.Image ? jest.fn().mockRejectedValue({statusCode: 404}) : jest.fn().mockResolvedValue(next),
+        remove: jest.fn(),
+      }));
+    });
+    afterEach(() => { delete process.env[SelfUpdateService.previousImageVariable]; });
+
+    test("the helper runs the new image and receives the previous image's defaults", async () => {
+      jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
+      const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), start: jest.fn(), wait: jest.fn().mockResolvedValue({StatusCode: 0}), remove: jest.fn()};
+      docker.createContainer.mockResolvedValue(helper);
+      await SelfUpdateService.start(docker, info, undefined, previous as any);
+      const config = docker.createContainer.mock.calls[0][0];
+      expect(config.Image).toBe(imageId);
+      const handedOver = config.Env.find((value: string) => value.startsWith(`${SelfUpdateService.previousImageVariable}=`));
+      expect(JSON.parse(Buffer.from(handedOver.split("=", 2)[1], "base64").toString())).toEqual({Config: previous.Config});
+    });
+
+    test("replace() uses the handed-over defaults when it cannot inspect the old image", async () => {
+      info.Config = {...info.Config, Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start"]};
+      process.env[SelfUpdateService.previousImageVariable] = Buffer.from(JSON.stringify({Config: previous.Config})).toString("base64");
+      await SelfUpdateService.replace(docker, id, imageId);
+      expect(docker.createContainer).toHaveBeenCalledWith(expect.objectContaining({
+        Entrypoint: ["/sbin/tini", "--"], Cmd: ["node", "dist/index.js"],
+      }));
+    });
+
+    test("replace() keeps the container's settings when no defaults were handed over", async () => {
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      info.Config = {...info.Config, Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start"]};
+      await SelfUpdateService.replace(docker, id, imageId);
+      expect(docker.createContainer).toHaveBeenCalledWith(expect.objectContaining({
+        Entrypoint: ["docker-entrypoint.sh"], Cmd: ["npm", "run", "start"],
+      }));
+      expect(console.warn).toHaveBeenCalled();
+    });
+  });
+
   test("failed helper startup retains diagnostics without stopping this instance", async () => {
     jest.spyOn(SelfUpdateService, "getContainerId").mockReturnValue(id);
     const helper = {attach: jest.fn().mockResolvedValue(new PassThrough()), wait: jest.fn().mockResolvedValue({StatusCode: 1}), start: jest.fn().mockRejectedValue(new Error("start failed")), remove: jest.fn()};

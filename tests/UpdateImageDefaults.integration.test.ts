@@ -32,12 +32,33 @@ describeDocker("normal update with a real Docker daemon and registry", () => {
 
   const run = (...args: string[]) => execFileSync("docker", args, { stdio: ["pipe", "pipe", "pipe"] }).toString().trim();
 
-  function buildAndPush(marker: string, extra: string) {
-    execFileSync("docker", ["build", "-t", image, "-"], {
+  function buildAndPush(marker: string, extra: string, tag = image) {
+    execFileSync("docker", ["build", "-t", tag, "-"], {
       input: `FROM busybox:1.36\nVOLUME /data\nENV IMAGE_DEFAULT=${marker}\n${extra}\nLABEL image-default=${marker}\nCMD ["sh", "-c", "echo ${marker}; exec sleep 600"]\n`,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    run("push", image);
+    run("push", tag);
+  }
+
+  /**
+   * Publishes v2 under the image's tag in the registry only. Locally the tag
+   * keeps pointing at v1 until MqDockerUp's own pull moves it, as in real use.
+   */
+  async function publishNewVersion() {
+    const staging = image.replace(/:latest$/, ":staging");
+    buildAndPush("v2", "", staging);
+    run("rmi", staging);
+    const accept = [
+      "application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
+      "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.docker.distribution.manifest.v2+json",
+    ].join(", ");
+    const base = "http://localhost:5000/v2/update-defaults-test/app/manifests";
+    const manifest = await fetch(`${base}/staging`, { headers: { Accept: accept } });
+    expect(manifest.ok).toBe(true);
+    const put = await fetch(`${base}/latest`, {
+      method: "PUT", headers: { "Content-Type": manifest.headers.get("content-type") ?? "" }, body: await manifest.arrayBuffer(),
+    });
+    expect(put.status).toBe(201);
   }
 
   async function removeOwned() {
@@ -87,10 +108,7 @@ describeDocker("normal update with a real Docker daemon and registry", () => {
     await custom.start();
     const oldPlainId = plain.id;
 
-    buildAndPush("v2", "");
-    // Diagnostics: is the old image still found by ID once its tag moved?
-    const oldImageId = (await plain.inspect()).Image;
-    console.log(`image store: ${run("info", "--format", "{{json .DriverStatus}}")}; old image ${oldImageId} after retag: ${await docker.getImage(oldImageId).inspect().then(() => "found", (error: any) => `missing (${error.statusCode})`)}`);
+    await publishNewVersion();
     jest.clearAllMocks();
 
     await DockerService.updateContainer(oldPlainId);

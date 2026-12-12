@@ -473,7 +473,7 @@ export default class DockerService {
                   await HomeassistantService.publishUpdateProgressMessage(info, mqttClient, reliableProgress ? 100 : null, true);
 
                   if (SelfUpdateService.isSelf(info)) {
-                    await SelfUpdateService.start(DockerService.docker, info, DockerService.getSelfUpdateTimeout());
+                    await SelfUpdateService.start(DockerService.docker, info, DockerService.getSelfUpdateTimeout(), previousImage);
                     resolve();
                     return;
                   }

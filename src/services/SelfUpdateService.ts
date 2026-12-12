@@ -8,6 +8,8 @@ import {alignPrimaryMacAddress, copyEndpointConfig, dropUnsupportedMacAddresses}
 /** Replaces this instance from a short-lived process that survives its shutdown. */
 export default class SelfUpdateService {
   public static readonly predecessorVariable = "MQDOCKERUP_PREDECESSOR_ID";
+  /** Env var carrying the previous image's Config to the helper (base64 JSON). */
+  public static readonly previousImageVariable = "MQDOCKERUP_PREVIOUS_IMAGE";
   public static readonly helperLabel = "mqdockerup.self_update";
   public static readonly timeoutVariable = "MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT";
   public static readonly defaultReadyTimeout = 600;
@@ -72,19 +74,26 @@ export default class SelfUpdateService {
     return extension === ".ts" ? ["node_modules/ts-node/dist/bin.js", script] : [script];
   }
 
-  public static async start(docker: Docker, info: ContainerInspectInfo, timeoutSeconds?: unknown): Promise<void> {
+  public static async start(docker: Docker, info: ContainerInspectInfo, timeoutSeconds?: unknown, previousImage?: Docker.ImageInspectInfo): Promise<void> {
     if (!this.canUpdate(info)) throw new Error("Self-update requires an identified container and a mounted Docker socket without AutoRemove");
     // Validate before pulling metadata or creating anything that needs cleanup.
     const timeout = this.parseReadyTimeout(timeoutSeconds ?? process.env[this.timeoutVariable]);
     const image = await docker.getImage(info.Config.Image).inspect();
     const socket = info.Mounts.find(mount => mount.Destination === this.socketPath)!;
+    // With Docker's containerd image store the running image can no longer be
+    // found by ID once the pull moved its tag; the helper then runs the new one.
+    const helperImage = await docker.getImage(info.Image).inspect().then(() => info.Image, () => image.Id);
+    const env = [`${this.timeoutVariable}=${timeout / 1000}`];
+    // The helper needs the old image's defaults to tell them from the user's
+    // settings; hand them over in case it cannot inspect that image either.
+    if (previousImage?.Config) env.push(`${this.previousImageVariable}=${Buffer.from(JSON.stringify({Config: previousImage.Config})).toString("base64")}`);
     const helper = await docker.createContainer({
       name: `mqdockerup-self-update-${info.Id}-${Date.now()}`,
-      Image: info.Image,
+      Image: helperImage,
       WorkingDir: "/app",
       Entrypoint: ["node"],
       Cmd: [...this.helperCommand(), info.Id, image.Id],
-      Env: [`${this.timeoutVariable}=${timeout / 1000}`],
+      Env: env,
       Labels: { [this.helperLabel]: info.Id, "mqdockerup.ignore_container": "true", "mqdockerup.ignore_updates": "true" },
       HostConfig: {
         Binds: [`${socket.Source}:${this.socketPath}`],
@@ -117,6 +126,18 @@ export default class SelfUpdateService {
     }
   }
 
+  /** The previous image's Config handed over by start(), if any. */
+  private static handedOverPreviousImage(): Docker.ImageInspectInfo | undefined {
+    const value = process.env[this.previousImageVariable];
+    if (!value) return undefined;
+    try {
+      const parsed = JSON.parse(Buffer.from(value, "base64").toString("utf8"));
+      return parsed?.Config ? parsed as Docker.ImageInspectInfo : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   public static buildConfig(info: ContainerInspectInfo, previous?: Docker.ImageInspectInfo, next?: Docker.ImageInspectInfo): Docker.ContainerCreateOptions {
     const config: Docker.ContainerCreateOptions = {
       ...mergeImageDefaults(info, previous, next),
@@ -138,7 +159,8 @@ export default class SelfUpdateService {
     if (image.Id !== imageId) throw new Error("Image reference changed before self-update");
     // Legacy destination-only binds can omit Name in container inspect.
     await resolveVolumeNames(docker, info);
-    const previous = await docker.getImage(info.Image).inspect();
+    const previous = await docker.getImage(info.Image).inspect().catch(() => this.handedOverPreviousImage());
+    if (!previous) console.warn(`Could not inspect the previous image ${info.Image}; keeping the container's settings as they are`);
     const config = this.buildConfig(info, previous, image);
     const name = config.name!;
     const endpoints: Record<string, any> = {};
