@@ -221,3 +221,34 @@ describe('IgnoreService with a partially defined config', () => {
     expect(() => service.ignoreUpdates(makeInspectInfo('nginx:latest', '/nginx'))).not.toThrow();
   });
 });
+
+describe('ignore lists (IGNORE_CONTAINERS / IGNORE_UPDATES)', () => {
+  const ORIGINAL_ENV = process.env;
+
+  beforeEach(() => {
+    jest.resetModules();
+    process.env = { ...ORIGINAL_ENV };
+    delete process.env.IGNORE_CONTAINERS;
+    delete process.env.IGNORE_UPDATES;
+  });
+
+  afterAll(() => {
+    process.env = ORIGINAL_ENV;
+  });
+
+  it('ignores a listed container and matches names exactly, not as a substring of the list', () => {
+    const service = loadIgnoreServiceWithEnv({ IGNORE_CONTAINERS: 'webapp, redis' });
+    expect(service.ignoreContainer(makeContainerInfo(['/webapp']))).toBe(true);
+    expect(service.ignoreContainer(makeContainerInfo(['/redis']))).toBe(true);
+    expect(service.ignoreContainer(makeContainerInfo(['/web']))).toBe(false);
+    expect(service.ignoreContainer(makeContainerInfo(['/app']))).toBe(false);
+    expect(service.ignoreContainer(makeContainerInfo(['/red']))).toBe(false);
+  });
+
+  it('ignores updates of a listed container and matches names exactly', () => {
+    const service = loadIgnoreServiceWithEnv({ IGNORE_UPDATES: 'webapp,redis' });
+    expect(service.ignoreUpdates(makeInspectInfo('nginx:latest', '/webapp'))).toBe(true);
+    expect(service.ignoreUpdates(makeInspectInfo('nginx:latest', '/web'))).toBe(false);
+    expect(service.ignoreUpdates(makeInspectInfo('nginx:latest', '/app'))).toBe(false);
+  });
+});
