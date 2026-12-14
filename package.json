@@ -26,7 +26,7 @@
   "dependencies": {
     "dockerode": "^5.0.1",
     "figlet": "^1.13.0",
-    "mqtt": "^5.16.1",
+    "mqtt": "^5.17.0",
     "winston": "^3.19.0",
     "yaml": "^2.9.1"
   },
