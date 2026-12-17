@@ -10,12 +10,14 @@ import {execFileSync} from "child_process";
  * real Docker daemon. Explicit opt-in: MQDOCKERUP_SELF_UPDATE_DOCKER_TEST=1 and
  * MQDOCKERUP_SELF_UPDATE_TEST_IMAGE set to an image built from this checkout's
  * Dockerfile (e.g. `docker build -t mqdockerup:ci .`). It starts a throwaway
- * registry on localhost:5001 and owns only the resources named or labelled below.
+ * registry on a Docker-assigned loopback port and owns only the resources named
+ * or labelled below.
  *
  * Like the app, the container under test inspects its own image before pulling
  * the new version, which moves the tag. With Docker's containerd image store the
- * old image can then no longer be found by ID, so the helper runs the new image
- * and gets the old image's defaults through MQDOCKERUP_PREVIOUS_IMAGE.
+ * old image may no longer be found by ID. The helper then runs the new image
+ * and gets the old image's defaults through MQDOCKERUP_PREVIOUS_IMAGE. A separate
+ * fault-injection case exercises that 404 fallback on either image store.
  */
 const describeDocker = process.env.MQDOCKERUP_SELF_UPDATE_DOCKER_TEST === "1" ? describe : describe.skip;
 describeDocker("self-update with a real Docker daemon", () => {
@@ -23,7 +25,8 @@ describeDocker("self-update with a real Docker daemon", () => {
   const prefix = "mqdockerup-test-self-update";
   const registry = `${prefix}-registry`;
   const repository = "self-update-test/app";
-  const image = `localhost:5001/${repository}:latest`;
+  let registryPort = "";
+  let image = "";
   const base = process.env.MQDOCKERUP_SELF_UPDATE_TEST_IMAGE;
   const label = "mqdockerup.self_update_test";
   const helperLabel = "mqdockerup.self_update";
@@ -66,6 +69,24 @@ describeDocker("self-update with a real Docker daemon", () => {
         docker.modem.followProgress(stream, done => done ? reject(done) : resolve());
       }));
       console.info('PULLED');
+      if (process.env.MISSING_PREVIOUS_IMAGE === 'true') {
+        // Inject only the parent's old-image inspection failure. Pulling,
+        // helper execution, replacement, readiness and cleanup still use Docker.
+        const getImage = docker.getImage.bind(docker);
+        docker.getImage = reference => {
+          const handle = getImage(reference);
+          if (reference === self.Image) {
+            handle.inspect = async () => { throw Object.assign(new Error('Previous image not found'), {statusCode: 404}); };
+          }
+          return handle;
+        };
+      }
+      const previousAvailable = await docker.getImage(self.Image).inspect().then(() => true, error => {
+        if (error.statusCode === 404) return false;
+        throw error;
+      });
+      const expectedHelperImage = previousAvailable ? self.Image : (await docker.getImage(self.Config.Image).inspect()).Id;
+      fs.writeFileSync('/state/expected-helper-image', expectedHelperImage);
       await Service.start(docker, await docker.getContainer(id).inspect(), undefined, previous);
     })().catch(error => { console.error(error); process.exitCode = 1; });
   `;
@@ -93,7 +114,7 @@ describeDocker("self-update with a real Docker daemon", () => {
       "application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
       "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.docker.distribution.manifest.v2+json",
     ].join(", ");
-    const manifests = `http://localhost:5001/v2/${repository}/manifests`;
+    const manifests = `http://127.0.0.1:${registryPort}/v2/${repository}/manifests`;
     const manifest = await fetch(`${manifests}/staging`, {headers: {Accept: accept}});
     if (!manifest.ok) throw new Error(`Could not read the staging manifest: ${manifest.status}`);
     const put = await fetch(`${manifests}/latest`, {
@@ -123,10 +144,14 @@ describeDocker("self-update with a real Docker daemon", () => {
     const info = await docker.info();
     containerdStore = JSON.stringify(info.DriverStatus ?? []).includes("io.containerd.snapshotter");
     console.info(`Docker ${info.ServerVersion}, storage driver ${info.Driver}, containerd image store: ${containerdStore}`);
-    run("run", "-d", "--name", registry, "-p", "5001:5000", "registry:2");
+    run("run", "-d", "--name", registry, "--label", "mqdockerup.ignore_container=true", "--label", "mqdockerup.ignore_updates=true", "-p", "127.0.0.1::5000", "registry:2");
+    const registryInfo = await docker.getContainer(registry).inspect();
+    registryPort = registryInfo.NetworkSettings.Ports["5000/tcp"]?.[0]?.HostPort || "";
+    if (!registryPort) throw new Error("Test registry has no published port");
+    image = `localhost:${registryPort}/${repository}:latest`;
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
-      if (await fetch("http://localhost:5001/v2/").then(response => response.ok, () => false)) break;
+      if (await fetch(`http://127.0.0.1:${registryPort}/v2/`).then(response => response.ok, () => false)) break;
       await new Promise(resolve => setTimeout(resolve, 500));
     }
     await publishNewVersion();
@@ -137,7 +162,7 @@ describeDocker("self-update with a real Docker daemon", () => {
     staticAddress = `${subnet.split(".").slice(0, 3).join(".")}.100`;
   }, 180000);
 
-  async function create(fail = false, skipReady = false) {
+  async function create(fail = false, skipReady = false, missingPrevious = false) {
     // The local tag points at the old version again; the registry has the new one.
     build(image, "old", "ENV OLD_ONLY=old\nLABEL removed-label=old");
     const donor = await docker.createContainer({
@@ -147,7 +172,7 @@ describeDocker("self-update with a real Docker daemon", () => {
     for (const mount of (await donor.inspect()).Mounts) if (mount.Type === "volume" && mount.Name) volumes.add(mount.Name);
     const old = await docker.createContainer({
       name: prefix, Image: image, Hostname: "custom-updater-hostname", WorkingDir: "/tmp",
-      Env: [`FAIL_REPLACEMENT=${fail}`, `SKIP_READY=${skipReady}`, "MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT=30"], Volumes: {"/state": {}, "/app/data": {}},
+      Env: [`FAIL_REPLACEMENT=${fail}`, `SKIP_READY=${skipReady}`, `MISSING_PREVIOUS_IMAGE=${missingPrevious}`, "MQDOCKERUP_SELF_UPDATE_READY_TIMEOUT=30"], Volumes: {"/state": {}, "/app/data": {}},
       Labels: {[label]: "true", "mqdockerup.ignore_container": "true", "mqdockerup.ignore_updates": "true"},
       ExposedPorts: {"12345/tcp": {}},
       HostConfig: {Binds: ["/var/run/docker.sock:/var/run/docker.sock", "/destination-only"], NetworkMode: `${prefix}-primary`, RestartPolicy: {Name: "no"},
@@ -213,12 +238,12 @@ describeDocker("self-update with a real Docker daemon", () => {
     if (!ownsResources) return;
     await docker.getContainer(registry).remove({force: true, v: true}).catch(() => {});
     for (const network of [secondary, primary]) if (network) await network.remove().catch(() => {});
-    await docker.getImage(image).remove({force: true}).catch(() => {});
+    if (image) await docker.getImage(image).remove({force: true}).catch(() => {});
     for (const owned of await docker.listImages({filters: {label: [label]}})) await docker.getImage(owned.Id).remove({force: true}).catch(() => {});
   }, 60000);
 
-  test("the helper survives its caller and preserves settings, volumes, both networks and the static IP", async () => {
-    const {old, info} = await create();
+  test.each([false, true])("the helper preserves settings, volumes and networks (old-image 404 injected: %s)", async missingPrevious => {
+    const {old, info} = await create(false, false, missingPrevious);
     const oldImageId = info.Image;
     expect((await docker.getImage(oldImageId).inspect()).Config.Labels?.["image-default"]).toBe("old");
     await trigger(old);
@@ -268,10 +293,12 @@ describeDocker("self-update with a real Docker daemon", () => {
     const previous = JSON.parse(Buffer.from(handedOver!.slice(handedOver!.indexOf("=") + 1), "base64").toString("utf8"));
     expect(previous.Config.Labels["image-default"]).toBe("old");
     expect(previous.Config.Env).toContain("OLD_ONLY=old");
-    // With the containerd image store the pull made the old image unfindable by
-    // ID, so the helper fell back to the new image. The classic store keeps it.
-    expect(helper!.Image).toBe(containerdStore ? newImage.Id : oldImageId);
-    console.info(`Helper ran ${helper!.Image === newImage.Id ? "the new image (old image gone by ID)" : "the old image"}`);
+    // Store type alone does not guarantee that the old image disappeared.
+    // Match the actual lookup before handoff, and explicitly test its 404 path.
+    const expectedHelperImage = run("exec", replacement.Id, "cat", "/state/expected-helper-image");
+    expect(helper!.Image).toBe(expectedHelperImage);
+    if (missingPrevious) expect(helper!.Image).toBe(newImage.Id);
+    console.info(`Helper ran ${helper!.Image === newImage.Id ? `the new image (${missingPrevious ? "old-image 404 injected" : "old image gone by ID"})` : "the old image"}`);
 
     await until(async () => !(await docker.listContainers({all: true})).some(container => container.Labels[helperLabel] === old.id));
   }, 150000);
